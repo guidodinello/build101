@@ -186,7 +186,8 @@ def test_a_bool_or_fractional_byte_size_degrades_to_absent(byte_size: object) ->
 
 
 @pytest.mark.parametrize(
-    ("timestamp", "expected"), [("1792270000", 1792270000), (1792270000.0, 1792270000)]
+    ("timestamp", "expected"),
+    [("1792270000", 1792270000), (1792270000.0, 1792270000), (1792270000.123, 1792270000)],
 )
 def test_a_whole_timestamp_is_read_as_a_string_or_a_number(
     timestamp: object, expected: int

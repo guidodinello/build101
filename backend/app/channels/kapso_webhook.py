@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import math
 from typing import Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
@@ -34,6 +35,14 @@ def _int_or_none(value: object) -> int | None:
         return int(value)
     except ValueError:
         return None
+
+
+def _timestamp_or_none(value: object) -> int | None:
+    """Like `_int_or_none`, but a fractional epoch is truncated, not dropped: `is_stale` counts a
+    missing timestamp as fresh, so dropping it would let the message skip the replay window."""
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    return _int_or_none(value)
 
 
 def _object_or_none(value: object) -> object:
@@ -97,7 +106,7 @@ class _Message(BaseModel):
     id: _OptStr = None
     sender: str = Field(validation_alias="from")
     type: object = None
-    timestamp: Annotated[int | None, BeforeValidator(_int_or_none)] = None
+    timestamp: Annotated[int | None, BeforeValidator(_timestamp_or_none)] = None
     text: _Block = None
     interactive: _Block = None
     image: _Block = None
