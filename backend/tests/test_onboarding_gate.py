@@ -11,10 +11,12 @@ from app.channels.base import ChannelPort, InboundMessage
 from app.channels.kapso_webhook import parse_message
 from app.conversation import onboarding
 from app.conversation.onboarding import OnboardingGate
+from app.conversation.voice_notes import VoiceNotes
 from app.copy import messages_es
 from app.db.models import Business, MagicLink
+from app.transcription.mock import MockTranscriber
 from tests.conftest import FIXTURES, requires_db
-from tests.fakes import FakeChannel
+from tests.fakes import EventLog, FakeChannel
 
 pytestmark = requires_db
 
@@ -66,7 +68,12 @@ class Rig:
 @pytest.fixture
 def rig(sessions: async_sessionmaker[AsyncSession]) -> Rig:
     chat = FakeChat()
-    return Rig(OnboardingGate(chat, sessions, FRONTEND, ASSISTANT), chat, FakeChannel(), sessions)
+    return Rig(
+        OnboardingGate(chat, EventLog(), sessions, FRONTEND, ASSISTANT),
+        chat,
+        FakeChannel(),
+        sessions,
+    )
 
 
 async def add_business(rig: Rig, state: str) -> None:
@@ -81,6 +88,19 @@ async def test_an_unknown_number_gets_the_welcome(rig: Rig) -> None:
     assert rig.replies() == [messages_es.welcome(ASSISTANT)]
     assert (await rig.business()).onboarding_state == "awaiting_name"
     assert rig.chat.handled == []
+
+
+async def test_a_reaction_during_onboarding_goes_to_the_chat_and_never_becomes_the_name(
+    rig: Rig,
+) -> None:
+    # The chat reads it and approves nothing: no "¿Lo subo?" was ever delivered.
+    reaction = message("text", kind="reaction", reaction_emoji="👍")
+
+    await rig.gate.handle(reaction, rig.channel)
+
+    assert rig.channel.sent == []
+    assert await rig.business() is None
+    assert rig.chat.handled == [reaction]
 
 
 async def test_the_name_is_saved_and_the_link_sent(rig: Rig) -> None:
@@ -153,7 +173,7 @@ async def test_the_reminder_comes_back_after_the_cooldown(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     chat = FakeChat()
-    gate = OnboardingGate(chat, sessions, FRONTEND, ASSISTANT, reminder_cooldown_s=0)
+    gate = OnboardingGate(chat, EventLog(), sessions, FRONTEND, ASSISTANT, reminder_cooldown_s=0)
     rig = Rig(gate, chat, FakeChannel(), sessions)
     await add_business(rig, "awaiting_web_form")
 
@@ -194,7 +214,7 @@ async def test_the_per_sender_state_stays_bounded_under_many_numbers(
 ) -> None:
     monkeypatch.setattr(onboarding, "MAX_TRACKED_KEYS", 3)
     chat, channel = FakeChat(), FakeChannel()
-    gate = OnboardingGate(chat, sessions, FRONTEND, ASSISTANT)
+    gate = OnboardingGate(chat, EventLog(), sessions, FRONTEND, ASSISTANT)
 
     for number in range(10):
         await gate.handle(message("text", text="Hola", sender=f"598990000{number:02d}"), channel)
@@ -203,3 +223,30 @@ async def test_the_per_sender_state_stays_bounded_under_many_numbers(
     assert len(gate._welcomed_at) == 3
     assert len(gate._last_prompt) == 3
     assert len(gate._locks) == 0  # no lock outlives its turn
+
+
+async def test_a_name_said_in_a_voice_note_without_kapsos_transcript_moves_forward(
+    rig: Rig,
+) -> None:
+    await rig.gate.handle(text("Hola"), rig.channel)
+    untranscribed = message("audio", timestamp=after_the_welcome())
+    untranscribed.audio.transcript = None
+    voice_notes = VoiceNotes(rig.gate, MockTranscriber("Muebles Ramírez"), 3, rig.sessions)
+
+    await voice_notes.handle(untranscribed, rig.channel)
+
+    business = await rig.business()
+    assert business.name == "Muebles Ramírez"
+    assert business.onboarding_state == "awaiting_web_form"
+
+
+async def test_a_voice_note_too_long_for_the_name_says_so(rig: Rig) -> None:
+    await add_business(rig, "awaiting_name")
+    too_long = message("audio")
+    too_long.audio.transcript = None
+    too_long.audio.too_long = True
+
+    await rig.gate.handle(too_long, rig.channel)
+
+    assert rig.replies() == [messages_es.AUDIO_TOO_LONG]
+    assert (await rig.business()).onboarding_state == "awaiting_name"

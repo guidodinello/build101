@@ -20,12 +20,16 @@ class PublishResult(BaseModel):
     publishing, or retries a transient error on its own). The post may well go live: do not
     report a failure and do not re-publish; the webhook (T29) or a later status check confirms
     it. `scheduled` is reserved for a post the caller asked to publish later (T30).
+
+    `live`: a `pending` post the provider already reports as published, whose permalink has not
+    come back yet. It is live, so it never ends up unconfirmed: without a link, it is published.
     """
 
     status: Literal["published", "scheduled", "pending", "failed"]
     external_post_id: str | None = None
     permalink: str | None = None
     error: str | None = None
+    live: bool = False
 
 
 @runtime_checkable
@@ -42,6 +46,10 @@ class PublisherPort(Protocol):
         when: datetime | None = None,
         idempotency_key: str | None = None,
     ) -> PublishResult: ...
+
+    async def status(self, external_post_id: str) -> PublishResult:
+        """Where a post the provider already has stands now. Never publishes."""
+        ...
 
 
 class PublisherError(Exception):
