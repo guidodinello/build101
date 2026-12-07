@@ -43,7 +43,7 @@ from .events import Notify
 from .history import Compactor, DbHistory, History, InMemoryHistory
 from .library import BrandLibrary
 from .notes import DbNotes, InMemoryNotes, OwnerNotes
-from .onboarding import OnboardingGate
+from .onboarding import EarlyPhotos, OnboardingGate
 from .outbound import FixedReplies
 from .photo_batches import PHOTO_DEBOUNCE_S, PhotoBatches
 from .photo_keeper import PhotoKeeper
@@ -298,6 +298,23 @@ def build_conversation(
                     critic=design_critic(settings, model),
                 )
             )
+            # Photos sent before the form are kept as Brand assets, so only with the database and
+            # Storage. Its replies are fixed copy, like the rest of the gate's.
+            early_photos = (
+                EarlyPhotos(
+                    PhotoBatches(
+                        InMemoryPhotos(),
+                        None,
+                        settings.max_photo_mb,
+                        FixedReplies(history),
+                        background=chat.background,
+                    ),
+                    PhotoKeeper(model, sessions, storage),
+                    chat.background,
+                )
+                if sessions and storage
+                else None
+            )
             handler: InboundHandler = (
                 OnboardingGate(
                     chat.handler,
@@ -305,6 +322,7 @@ def build_conversation(
                     sessions,
                     settings.frontend_url,
                     settings.assistant_name,
+                    photos=early_photos,
                 )
                 if sessions
                 else chat.handler
