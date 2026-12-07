@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from app.carousel.schemas import (
 )
 from app.knowledge.base import CatalogItem
 from app.llm.client import Content, StructuredModel, image_content, text_content
+from app.posts.voseo import tuteo_forms
 from app.prompts import tagged
 
 from .checks import Figure, clean_hashtags, cut_unsourced, drop_unsourced, known_figures
@@ -75,6 +77,16 @@ class PreviousPost:
     change: str | None  # the Owner's change, when it isn't already in the new brief
 
 
+def tuteo_note(forms: list[str], draft: BaseModel) -> str:
+    """The rewrite request, with the first draft, so the model edits it instead of starting over."""
+    return (
+        f'Your draft below used tuteo ({", ".join(forms)}). Rewrite it with "vos" '
+        "(tenés, querés, mirá, escribinos), changing nothing else: keep every other word, "
+        "figure, product, hashtag and slide as it is.\n\n"
+        + tagged("draft", draft.model_dump(mode="json"))
+    )
+
+
 class PostDrafter:
     """Brief + photos + Brand Brain → the post's copy, and for a design the generator's input.
 
@@ -87,6 +99,29 @@ class PostDrafter:
     def __init__(self, model: StructuredModel, designer: StructuredModel | None = None) -> None:
         self._model = model
         self._designer = designer or model
+
+    async def _structured[T: BaseModel](
+        self,
+        model: StructuredModel,
+        system: str,
+        content: list[Content],
+        schema: type[T],
+        written: Callable[[T], list[str]],
+    ) -> T:
+        """One structured call; a draft in tuteo gets one rewrite with "vos", and a second miss is
+        logged and sent on. The figure, hashtag and promo checks run on what this returns, so a
+        rewrite passes them like any draft."""
+        draft = await model.structured(AGENT, system, content, schema, "medium")
+        forms = tuteo_forms(*written(draft))
+        if not forms:
+            return draft
+        logger.warning("post draft in tuteo (%s), asking for one rewrite", ", ".join(forms))
+        retried = await model.structured(
+            AGENT, system, [*content, text_content(tuteo_note(forms, draft))], schema, "medium"
+        )
+        if left := tuteo_forms(*written(retried)):
+            logger.warning("post draft still in tuteo (%s)", ", ".join(left))
+        return retried
 
     async def copy(
         self,
@@ -106,12 +141,12 @@ class PostDrafter:
             f"{products_section(products)}{trend_section(trend_notes)}"
             f"{recent_section(recent_captions)}"
         )
-        copy = await self._model.structured(
-            AGENT,
+        copy = await self._structured(
+            self._model,
             system_prompt(brand, notes),
             request_content(request, photos),
             PostCopy,
-            "medium",
+            copy_text,
         )
         known = figure_sources(brief, brand, notes, prices, previous, products)
         return checked_copy(copy, known, brand)
@@ -131,12 +166,12 @@ class PostDrafter:
             f"they are.\n\nBrief: {previous.brief}{revision_section(previous)}"
             f"{products_section(products)}"
         )
-        copy = await self._model.structured(
-            AGENT,
+        copy = await self._structured(
+            self._model,
             system_prompt(brand, notes),
             request_content(request, photos),
             PostCopy,
-            "medium",
+            copy_text,
         )
         known = figure_sources(previous.brief, brand, notes, prices, previous, products)
         return checked_copy(copy, known, brand)
@@ -165,12 +200,12 @@ class PostDrafter:
             f"Brief: {brief}{revision_section(previous)}{products_section(products)}"
             f"{trend_section(trend_notes)}{recent_section(recent_captions)}"
         )
-        draft = await self._designer.structured(
-            AGENT,
+        draft = await self._structured(
+            self._designer,
             system_prompt(brand, notes),
             request_content(request, photos),
             CarouselDraft,
-            "medium",
+            design_text,
         )
         known = figure_sources(brief, brand, notes, prices, previous, products)
         slides = [
@@ -212,6 +247,19 @@ class PostDrafter:
             style_notes=draft.style_notes,
         )
         return copy, carousel_brief
+
+
+def copy_text(draft: PostCopy) -> list[str]:
+    return [draft.caption, *draft.hashtags]
+
+
+def design_text(draft: CarouselDraft) -> list[str]:
+    slides = [
+        text
+        for slide in draft.slides
+        for text in (slide.kicker, slide.headline, slide.body, *slide.items)
+    ]
+    return [draft.caption, *draft.hashtags, *slides]
 
 
 def system_prompt(brand: BrandBrain | None, notes: list[str] | None = None) -> str:
