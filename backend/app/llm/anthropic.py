@@ -1,13 +1,20 @@
 import asyncio
 import logging
 import time
-from typing import Any, Self
+from typing import Literal, Self, TypeGuard, get_args
 
 import anthropic
-from anthropic.types.beta import BetaMessageParam
+from anthropic.types.beta import (
+    BetaBase64ImageSourceParam,
+    BetaImageBlockParam,
+    BetaMessageParam,
+    BetaTextBlockParam,
+)
+from google.genai import interactions
 from pydantic import BaseModel, ValidationError
 
 from .client import STRUCTURED_TIMEOUT_S, Content, LLMError, ThinkingLevel
+from .usage import Usage, report_usage
 
 logger = logging.getLogger(__name__)
 
@@ -15,16 +22,31 @@ MAX_TOKENS = 16_000
 # Server-side refusal fallbacks ("default" routes by refusal category); Haiku has none
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 NO_FALLBACK_PREFIX = "claude-haiku"
+# The image types the SDK's BetaBase64ImageSourceParam accepts
+ClaudeMediaType = Literal["image/jpeg", "image/png", "image/gif", "image/webp"]
+CLAUDE_MEDIA_TYPES = frozenset(get_args(ClaudeMediaType))
 
 
-def claude_content(block: Content) -> dict[str, Any]:
+def claude_content(block: Content) -> BetaImageBlockParam | BetaTextBlockParam:
     """A Gemini-shaped content block (app/llm/client.py) as a Messages API block."""
     if block["type"] == "image":
-        source = {"type": "base64", "media_type": block.get("mime_type"), "data": block.get("data")}
-        return {"type": "image", "source": source}
+        return {"type": "image", "source": image_source(block)}
     if block["type"] == "text":
         return {"type": "text", "text": block["text"]}
     raise ValueError(f"unsupported content block for Claude: {block['type']}")
+
+
+def image_source(block: interactions.ImageContentParam) -> BetaBase64ImageSourceParam:
+    media_type, data = block.get("mime_type"), block.get("data")
+    if not is_claude_media_type(media_type) or data is None:
+        raise ValueError(f"unsupported image for Claude: {media_type}")
+    return {"type": "base64", "media_type": media_type, "data": data}
+
+
+# TypeGuard, not TypeIs: Gemini's mime type includes UnrecognizedStr, a str subclass that TypeIs
+# keeps, and that would hide a typo in ClaudeMediaType from pyright.
+def is_claude_media_type(mime_type: str | None) -> TypeGuard[ClaudeMediaType]:
+    return mime_type in CLAUDE_MEDIA_TYPES
 
 
 class ClaudeStructured:
@@ -50,7 +72,7 @@ class ClaudeStructured:
         schema: type[T],
         thinking_level: ThinkingLevel,
     ) -> T:
-        blocks: list[Any] = [claude_content(block) for block in content]
+        blocks = [claude_content(block) for block in content]
         messages: list[BetaMessageParam] = [{"role": "user", "content": blocks}]
         fallback = not self._model.startswith(NO_FALLBACK_PREFIX)
         started = time.monotonic()
@@ -77,6 +99,18 @@ class ClaudeStructured:
             # `stop_reason` can be read
             raise LLMError(f"{agent}: output doesn't match {schema.__name__}: {exc}") from exc
         usage = response.usage
+        # Claude's `input_tokens` excludes the cache reads and writes, Gemini's includes them
+        cached = usage.cache_read_input_tokens or 0
+        written = usage.cache_creation_input_tokens or 0
+        report_usage(
+            Usage(
+                input_tokens=usage.input_tokens + cached + written,
+                cached_tokens=cached,
+                output_tokens=usage.output_tokens,
+                service_tier=usage.service_tier,
+                stop_reason=response.stop_reason,
+            )
+        )
         logger.info(
             "llm agent=%s model=%s stop=%s in=%s out=%s cache_read=%s latency_ms=%d",
             agent,

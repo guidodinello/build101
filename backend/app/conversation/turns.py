@@ -6,6 +6,7 @@ answers what code reports (`notify`, ADR 0026). They share one pipeline (`_run`)
 """
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,8 +31,9 @@ from app.llm.client import (
     text_content,
     user_step,
 )
+from app.llm.ledger import scoped
 from app.posts.lifecycle import PostLifecycle
-from app.prompts import load_prompt
+from app.prompts import escape, load_prompt
 from app.storage import StorageError
 
 from .approval import Approval
@@ -64,6 +66,13 @@ KEEP_ALIVE_S = 20.0
 OWNER_THINKING: ThinkingLevel = "medium"
 EVENT_THINKING: ThinkingLevel = "low"
 LOGGED_REPLY_CHARS = 300
+# What the Owner is told when the turn fails after one of these tools started its action, the one
+# that matters most to them first (AIQ-1).
+STARTED_ACTIONS = (
+    (frozenset({"approve_post"}), messages_es.PUBLISHING),
+    (frozenset({"create_post", "revise_post", "create_video"}), messages_es.POST_GENERATING),
+    (frozenset({"remember", "forget", "update_brand"}), messages_es.NOTED),
+)
 WEEKDAYS = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
 
 
@@ -85,7 +94,7 @@ class _Turn:
     with_photos: bool  # refresh the library, attach the unseen photos, keep the Owner posted
     owner_request: bool  # whether the tools that act on the Owner's words are allowed
     thinking: ThinkingLevel
-    message_id: str
+    message_id: str | None  # the Owner's message the typing indicator marks; None for an event
 
 
 class Turns:
@@ -135,19 +144,38 @@ class Turns:
         attached: bool,
     ) -> str:
         """The reply to send. `text` is what the model reads; `words`, the Owner's own text,
-        decides approval. A failed turn is `REPLY_FAILED` and leaves no trace in the history."""
+        decides approval.
+
+        A turn that fails after an action started (a post, a publish, a note) answers with that
+        action's short message and keeps the request and the actions in the history, closed by a
+        note. One that fails before is `REPLY_FAILED` and leaves no trace in the history.
+        """
         approval = self._lifecycle.approval_for(
             sender, words, attached=attached, recent_photos=self._photos.recent(sender)
         )
         turn = _Turn(user_step(text), text, approval, True, True, OWNER_THINKING, message_id)
         past = await self._history.get(sender)
-        answer = await self._run(sender, past, turn, channel)
-        if answer is None:
-            return messages_es.REPLY_FAILED
-        reply, steps = answer
-        # Only a completed turn enters the history, so a failure leaves no dangling user step.
+        reply, steps = await self._run(sender, past, turn, channel)
+        if not reply:
+            reply = started_action_message(steps)
+            if reply is None:
+                return messages_es.REPLY_FAILED
+            steps.append(user_step(interrupted_note(reply)))
         await self._remember(sender, past, [turn.stored, *steps], reply, offered=None)
         return reply
+
+    def note_sent(self, sender: str, message_id: str) -> None:
+        self._lifecycle.note_sent(sender, message_id)
+
+    async def reaction(
+        self, sender: str, emoji: str | None, target_message_id: str | None, channel: ChannelPort
+    ) -> None:
+        """Apply a yes reaction only to the exact message that most recently asked to publish."""
+        approval = self._lifecycle.reaction_approval(
+            sender, emoji, target_message_id, self._photos.recent(sender)
+        )
+        if approval.post_id:
+            self._toolbox.approve_reaction(sender, approval.post_id, approval, channel, self.notify)
 
     async def notify(self, sender: str, event: Event, channel: ChannelPort) -> None:
         """The model's own message about `event` (ADR 0026), under the sender's history lock.
@@ -158,8 +186,9 @@ class Turns:
         may not have it.
         """
         try:
-            async with self._history.lock(sender):
-                await self.event_turn(sender, event, channel)
+            with scoped(sender=sender):
+                async with self._history.lock(sender):
+                    await self.event_turn(sender, event, channel)
         except Exception:
             if verbatim(event):
                 raise
@@ -167,7 +196,7 @@ class Turns:
             logger.exception("%s event failed for %s", type(event).__name__, mask(sender))
 
     async def event_turn(
-        self, sender: str, event: Event, channel: ChannelPort, message_id: str = ""
+        self, sender: str, event: Event, channel: ChannelPort, message_id: str | None = None
     ) -> None:
         """Answer `event` with one model turn; the caller holds the sender's lock.
 
@@ -180,11 +209,13 @@ class Turns:
         step = user_step(note)
         past = await self._history.get(sender)
         if verbatim(event):
-            # Its text is fixed (the Owner reads it as written), so no model turn. The note goes
-            # in after the send: a message that never reached the Owner leaves no note.
+            # Its text is fixed (the Owner reads it as written), so no model turn. The note and
+            # the offer go after the send: a message that never reached the Owner leaves no note
+            # and keeps the publish question they may be answering.
             text = fallback(event)
             if text is not None:
                 await send(channel, sender, text, event)
+                self._lifecycle.note_reply(sender, text, offered_post(event))
             await self._history_extend(sender, past, [step])
             return
         if isinstance(event, PostSent | VideoSent):
@@ -203,21 +234,31 @@ class Turns:
             OWNER_THINKING if with_photos else EVENT_THINKING,
             message_id,
         )
-        answer = await self._run(sender, past, turn, channel)
-        if answer is None:
-            await self._send_fallback(sender, past, event, step, channel)
+        text, steps = await self._run(sender, past, turn, channel)
+        if not text:
+            told = started_action_message(steps)
+            if told is None:
+                await self._send_fallback(sender, past, event, step, channel)
+                return
+            # Like an Owner turn: the actions it started stay in the history, so the next turn
+            # knows a post is already on its way instead of starting another.
+            closed = [step, *steps, user_step(interrupted_note(told))]
+            await self._remember(sender, past, closed, told, offered=None)
+            sent_id = await send(channel, sender, told, event)
+            self.note_sent(sender, sent_id)
             return
-        text, steps = answer
         if isinstance(event, Published) and event.permalink and event.permalink not in text:
             # The link is data, not copy: it reaches the Owner exactly, whatever the model wrote.
             text = f"{text}\n{event.permalink}"
         await self._remember(sender, past, [step, *steps], text, offered_post(event))
-        await send(channel, sender, text, event)
+        sent_id = await send(channel, sender, text, event)
+        self.note_sent(sender, sent_id)
 
     async def _run(
         self, sender: str, past: list[Step], turn: _Turn, channel: ChannelPort
-    ) -> tuple[str, list[Step]] | None:
-        """The model's reply text and the steps of the turn, or None when it couldn't answer.
+    ) -> tuple[str, list[Step]]:
+        """The model's reply text and the steps of the turn. The text is "" when it couldn't
+        answer; the steps then hold the tool calls it made before failing.
 
         Marks the photos it showed the model as seen, only for a completed turn.
         """
@@ -241,17 +282,18 @@ class Turns:
                 self._keep_owner_posted(sender, turn.message_id, bool(unseen), channel),
                 f"keep-alive for {mask(sender)}",
             )
+        steps: list[Step] = []
         try:
-            text, steps = await self._converse(sender, past, current, turn, channel)
+            text = await self._converse(sender, past, current, turn, channel, steps)
         except LLMError:
             logger.warning("%s failed for %s", AGENT, mask(sender), exc_info=True)
-            return None
+            return "", steps
         finally:
             if keep_alive:
                 keep_alive.cancel()
         if not text:
             logger.warning("%s still calling tools after %d steps", AGENT, MAX_STEPS)
-            return None
+            return "", steps
         for photo in unseen:
             photo.seen = True
         return text, steps
@@ -269,15 +311,22 @@ class Turns:
         told = user_step(f'{event.note()}\nThe Owner was told: "{text}"')
         await self._history_extend(sender, past, [told])
         self._lifecycle.note_reply(sender, text, offered_post(event))
-        await send(channel, sender, text, event)
+        sent_id = await send(channel, sender, text, event)
+        self.note_sent(sender, sent_id)
 
     async def _converse(
-        self, sender: str, past: list[Step], current: Step, turn: _Turn, channel: ChannelPort
-    ) -> tuple[str, list[Step]]:
-        """Run the model and tool steps on `current`: the reply text ("" if it kept calling tools
-        until MAX_STEPS) and the steps of the turn. Raises LLMError."""
+        self,
+        sender: str,
+        past: list[Step],
+        current: Step,
+        turn: _Turn,
+        channel: ChannelPort,
+        steps: list[Step],
+    ) -> str:
+        """Run the model and tool steps on `current`, adding them to `steps`: the reply text (""
+        if it kept calling tools until MAX_STEPS). Raises LLMError, `steps` keeping the tool
+        calls made until then."""
         system = await self._system_for(sender)
-        steps: list[Step] = []
         for _ in range(MAX_STEPS):
             reply = await self._model.reply(
                 AGENT,
@@ -288,17 +337,17 @@ class Turns:
             )
             steps.extend(reply.steps)
             if not reply.function_calls:
-                return reply.text, steps
+                return reply.text
             for call in reply.function_calls:
                 result = await self._toolbox.run(
                     call, sender, channel, self.notify, turn.approval, turn.owner_request
                 )
                 steps.append(function_result_step(call, result))
-        return "", steps
+        return ""
 
     async def _system_for(self, sender: str) -> str:
         """The instructions, then what the model knows about this Business (ADR 0030)."""
-        known = render(await self._knowledge.of(sender))
+        known = render(await self._knowledge.of(sender), self._now().date())
         return f"{self._system}\n\n{known}" if known else self._system
 
     async def _remember(
@@ -335,7 +384,7 @@ class Turns:
         self._photos.set_logo(sender, logo)
 
     async def _keep_owner_posted(
-        self, sender: str, message_id: str, looking_at_photos: bool, channel: ChannelPort
+        self, sender: str, message_id: str | None, looking_at_photos: bool, channel: ChannelPort
     ) -> None:
         """A slow turn gets one "ya te digo" message, then the typing indicator again."""
         await asyncio.sleep(self._keep_alive_s)
@@ -345,7 +394,7 @@ class Turns:
             await channel.send_text(sender, holding)
         except ChannelError:
             logger.warning("holding message failed for %s", mask(sender), exc_info=True)
-        while True:
+        while message_id is not None:
             await mark_read(message_id, channel)
             await asyncio.sleep(self._keep_alive_s)
 
@@ -353,6 +402,27 @@ class Turns:
 def log_reply(sender: str, text: str) -> None:
     logger.info("%s replied to %s (%d chars)", AGENT, mask(sender), len(text))
     logger.debug("%s reply: %s", AGENT, text[:LOGGED_REPLY_CHARS])
+
+
+def started_action_message(steps: list[Step]) -> str | None:
+    """The short message for the action that matters most among those the tool calls in `steps`
+    started; None if none did (a call that returned an error started nothing)."""
+    started: set[str] = set()
+    for step in steps:
+        match step:
+            case {"type": "function_result", "name": str() as name, "result": str() as result}:
+                if "error" not in json.loads(result):
+                    started.add(name)
+            case _:
+                pass
+    return next((text for names, text in STARTED_ACTIONS if started & names), None)
+
+
+def interrupted_note(told: str) -> str:
+    return (
+        "[turn interrupted] Your reply to the Owner's message above failed after the actions "
+        f'above started; they are under way. The Owner was told: "{told}"'
+    )
 
 
 def offered_post(event: Event) -> str | None:
@@ -406,7 +476,7 @@ def context_block(
     listed = {photo.asset_id for photo in recent if photo.asset_id}
     kept = [photo for photo in library or [] if photo.asset_id not in listed]
     if kept:
-        described = "\n".join(f"- {photo.id}: {photo.caption}" for photo in kept)
+        described = "\n".join(f"- {photo.id}: {escape(photo.caption or '')}" for photo in kept)
         block += f"\n<brand_photos>\n{described}\n</brand_photos>"
     if has_logo:
         block += "\n<brand_logo>uploaded</brand_logo>"
@@ -420,7 +490,7 @@ def local_time(now: datetime) -> str:
 def describe_photo(photo: Photo) -> str:
     line = f"- {photo.id} sent {photo.received_at:%H:%M}"
     if photo.caption:
-        line += f', caption "{photo.caption}"'
+        line += f', caption "{escape(photo.caption)}"'
     if photo.description:
-        line += f": {photo.description}"
+        line += f": {escape(photo.description)}"
     return line

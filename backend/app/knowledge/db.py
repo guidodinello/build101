@@ -2,6 +2,7 @@
 
 import logging
 import uuid
+from datetime import date
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -11,7 +12,14 @@ from app.agents.data.niches import CURATED_WOOD_FURNITURE_UY, Niche
 from app.agents.niche_analyst import NicheReport, trend_notes
 from app.agents.schemas import BrandBrain
 from app.channels.inbound import mask
-from app.db.models import BrandBrainVersion, Business, NicheReportRow, OwnerNote, Product
+from app.db.models import (
+    AssetProduct,
+    BrandBrainVersion,
+    Business,
+    NicheReportRow,
+    OwnerNote,
+    Product,
+)
 from app.onboarding.state import awaiting, state_of
 
 from .base import BusinessFacts, BusinessKnowledge, CatalogItem, Note, short_id
@@ -42,13 +50,19 @@ async def active_products(
 
 
 async def latest_brand_brain(db: AsyncSession, business_id: uuid.UUID) -> BrandBrain | None:
-    row = await db.scalar(
+    row = await latest_brand_version(db, business_id)
+    return BrandBrain.model_validate(row.data) if row else None
+
+
+async def latest_brand_version(
+    db: AsyncSession, business_id: uuid.UUID
+) -> BrandBrainVersion | None:
+    return await db.scalar(
         select(BrandBrainVersion)
         .where(BrandBrainVersion.business_id == business_id)
         .order_by(BrandBrainVersion.version.desc())
         .limit(1)
     )
-    return BrandBrain.model_validate(row.data) if row else None
 
 
 def niche_of(business: Business) -> Niche:
@@ -73,6 +87,11 @@ async def latest_trend_notes(db: AsyncSession, business: Business) -> str | None
     return trend_notes(report) if report else None
 
 
+def offer_since(preferences: dict[str, object]) -> date | None:
+    since = preferences.get("current_offer_since")
+    return date.fromisoformat(since) if isinstance(since, str) else None
+
+
 class DbKnowledge:
     """Knowledge read fresh from Postgres on every call, in one session."""
 
@@ -88,12 +107,41 @@ class DbKnowledge:
             )
             return BusinessKnowledge()
 
+    async def products(self, sender: str, asset_ids: list[uuid.UUID]) -> list[CatalogItem]:
+        if not asset_ids:
+            return []
+        try:
+            async with self._sessions() as db:
+                business = await business_of(db, sender)
+                if business is None:
+                    return []
+                rows = await db.scalars(
+                    select(Product)
+                    .where(
+                        Product.business_id == business.id,
+                        Product.archived_at.is_(None),
+                        Product.id.in_(
+                            select(AssetProduct.product_id).where(
+                                AssetProduct.asset_id.in_(asset_ids)
+                            )
+                        ),
+                    )
+                    .order_by(Product.position, Product.id)
+                )
+                return [
+                    CatalogItem(row.name, row.price, row.description[:PRODUCT_DESCRIPTION_CHARS])
+                    for row in rows
+                ]
+        except SQLAlchemyError:
+            logger.warning("reading the post's products failed for %s", mask(sender), exc_info=True)
+            return []
+
     async def _read(self, sender: str) -> BusinessKnowledge:
         async with self._sessions() as db:
             business = await business_of(db, sender)
             if business is None:
                 return BusinessKnowledge()
-            brand = await latest_brand_brain(db, business.id)
+            version = await latest_brand_version(db, business.id)
             products = await active_products(db, business.id, MAX_PRODUCTS)
             rows = await db.scalars(
                 select(OwnerNote)
@@ -112,6 +160,7 @@ class DbKnowledge:
             website=business.website,
             instagram_handle=business.instagram_handle,
             current_offer=preferences.get("current_offer"),
+            current_offer_since=offer_since(preferences),
             onboarding_state=state_of(business),
             awaiting=awaiting(business),
         )
@@ -123,9 +172,10 @@ class DbKnowledge:
         ]
         return BusinessKnowledge(
             facts,
-            brand,
-            catalog,
-            notes,
+            BrandBrain.model_validate(version.data) if version else None,
+            brand_summary_sent=version is not None and version.summary_sent_at is not None,
+            catalog=catalog,
+            notes=notes,
             summary=business.conversation_summary,
             trend_notes=trends,
         )

@@ -34,6 +34,11 @@ Messages for the Owner. Since [ADR 0026](../decisions/0026-owner-messages-from-t
 | `welcome` | Flow 1, first message | ¡Hola! 👋 Soy {assistant_name}, tu agencia de marketing en WhatsApp. Te ayudo a planear, crear y publicar contenido para tus redes, y *nada se publica sin que vos lo apruebes*. ¿Cómo se llama tu negocio? | — |
 | `name_ack_link` | Flow 1, name received | ¡Buenísimo, {business_name}! Para conocer tu marca necesito unos datos y algunas fotos. Son 5 minutos desde el celu 👇 {onboarding_url} | — |
 | `link_reminder` | Message while `awaiting_web_form` | Para arrancar me falta que completes esto (5 min) 👇 {onboarding_url} | — |
+| `photos_kept` | Photos sent before the form is submitted (Flow 1, step 6), the first part of each reply below. Present tense: the photos are stored after the reply. Says how many were kept when the cap cuts an album short, and only that they arrived when none fit | Recibí la foto 📸 La guardo para usarla en tus posts. / Recibí las fotos 📸 Las guardo para usarlas en tus posts. / Recibí las fotos 📸 Guardo 2 para usarlas en tus posts. / Recibí la foto 📸 | — |
+| `welcome_with_photos` | Photos as the first message | The `welcome` with `photos_kept` before its question | — |
+| `photos_kept_ask_name` | Photos while `awaiting_name` | {photos_kept} Antes, contame: ¿cómo se llama tu negocio? | — |
+| `photos_kept_link` | Photos while `awaiting_web_form`, reminder due | {photos_kept} {link_reminder} | — |
+| `photos_kept_form` | Photos while `awaiting_web_form`, within the reminder cooldown | {photos_kept} Cuando completes el formulario que te mandé, arrancamos. | — |
 | `waitlist` | Any message from a number not on the pilot list (#186), whatever it sends and whatever its Business: at most once a day per number, then nothing. Fixed text, no model turn | ¡Hola! 👋 Gracias por escribirnos. {assistant_name} está en un piloto cerrado con pocos negocios. Cuando abramos más lugares lo vas a ver en nuestra web. | — |
 | `brand_generating` *(verbatim event `BrandGenerating`: fixed text, no model turn)* | Form submitted | ¡Gracias! Estoy estudiando tu marca, en un minuto te cuento lo que entendí ⏳ | — |
 | `brand_summary` | Flow 3, sent by the `generate_brand` job | Esto es lo que entendí de *{business_name}* 👇 {summary} ¿Es así? (`{summary}` is the Brand Strategist's own text, so this is a verbatim event, `BrandSummaryReady`: a fixed frame, no model turn, ADR 0026) | `brand_ok` "Sí, es mi marca" · `brand_fix` "Corregir algo" |
@@ -51,7 +56,7 @@ Messages for the Owner. Since [ADR 0026](../decisions/0026-owner-messages-from-t
 | `reel_preview_link` | Flow 5, Reel too big for WhatsApp (sent with the cover image as header) | 🎬 Reel para {when_label} — "{title}" {caption} Mirá el video acá 👇 {preview_url} | Same as `post_preview` |
 | `carousel_slide` *(label, fixed)* | Flow 5, carousel: caption of each slide image, sent in order (**draft**, [ADR 0022](../decisions/0022-carousels-in-mvp.md)) | {n}/{count} | — |
 | `carousel_preview` | Flow 5, after the last slide (**draft**) | 🖼️ Carrusel para {when_label} — "{title}" ({count} slides) {caption} | Same as `post_preview` |
-| `post_sent` **(event)** | Right after a post's images arrive | The orchestrator writes it from the `[post ... sent to the Owner]` note, in the voice above: asks if they like it and whether to publish it ("¿Te gusta? ¿Lo subo, o le cambio algo?"). If that turn fails, `post_actions` carries the buttons | `post_approve:{id}` "Aprobar" · `post_change:{id}` "Cambiar" · `post_discard:{id}` "Descartar" |
+| `post_sent` **(event)** | Right after a post's images arrive | The orchestrator writes it from the `[post ... sent to the Owner]` note, in the voice above: asks one question, whether to publish it as it is or change something ("¡Listo! ¿Lo subo así o le cambio algo?"), and ends with it: no "¿Te gusta?" before it, since a bare "sí" approves only when the publish question is the only question at the end (#193). If that turn fails, `post_actions` carries the buttons | `post_approve:{id}` "Aprobar" · `post_change:{id}` "Cambiar" · `post_discard:{id}` "Descartar" |
 | `photo_unreadable` **(event)** | A photo that can't be downloaded or opened | No pude abrir la foto 🙈 ¿Me la mandás de nuevo? | — |
 | `carousel_redo_ask` | `[Cambiar]` on a carousel (**draft**) | ¿Qué slide cambio y cómo? Decime el número. | — |
 | `post_change_prompt` **(event** `post_change_asked`**)** | `[Cambiar]` | ¿Qué le cambio? Por ejemplo: "más corto", "otra foto", "mencioná el envío gratis". | — |
@@ -66,20 +71,27 @@ Messages for the Owner. Since [ADR 0026](../decisions/0026-owner-messages-from-t
 | `schedule_ask` | `[Programar]` without date | ¿Para cuándo? Decime día y hora, por ejemplo "jueves a las 20". | — |
 | `published` **(event)** | Publish success: the permalink is always in the sent text; code appends it if the reply omits it | ¡Publicado! 🎉 {permalink} | — |
 | `publish_pending` **(event)** | Publish accepted, outcome not final or not known yet (the post may be live: never a failure) | Instagram lo está procesando, en un ratito aparece en tu cuenta ⏳ | — |
+| `publish_unconfirmed` **(event)** | A `publish_pending` post whose follow-up checks (about 2 h) never got a final answer from Instagram; sent once, and the post is never republished on its own | Instagram no me confirmó si lo publicó 🙈 Fijate en tu cuenta si ya aparece. | — |
 | `scheduled` | Schedule success | ¡Genial! Sale {when_label} ✅ | — |
 | `publish_failed` **(event)** | Publish error | Uy, Instagram no me dejó publicarlo 🙈 ¿Lo intento de nuevo? (no `{reason}`: Zernio's errors aren't Owner-facing) | `post_retry:{id}` "Reintentar": publishes again under a new idempotency key |
 | `need_ig` **(event** `publish_not_connected` **for a tap)** | Publish without IG connected: `PUBLISHER=zernio` without `ZERNIO_ACCOUNT_ID`, or an Owner other than `ZERNIO_OWNER_PHONE` while every Post goes to the shared account ([ADR 0024](../decisions/0024-mvp-single-demo-instagram-account.md#interim-publish-guard-2026-10-20)). In words the orchestrator relays the `need_ig` error; nothing is published and the Post keeps its status | Todavía no puedo publicar en tu Instagram, falta conectarlo de nuestro lado 🙈 (with the per-Business connect, #185: Para publicar necesito que conectes tu Instagram, es un toque 👇 {connect_url}) | — |
 | `job_failed` | A failed `generate_brand` job (the `JobFailed` event, raised by the job runner: a verbatim event, fixed text like `brand_generating`) | Uy, se me trabó algo armando esto. ¿Lo intento de nuevo? | `retry:{job_id}` "Reintentar" |
+| `post_timed_out` **(fallback of** `post_failed` **with reason `deadline`)** | A Post that didn't get its images ready within `POST_DEADLINE_S` (default 240 s); the orchestrator writes it from the event and offers to try again | Uy, el post estaba tardando demasiado y lo frené 🙈 ¿Lo intento de nuevo? | — |
 | `stale_button` **(event)** | Button no longer valid for the current state | Ese botón ya no está activo 🙂 | — |
 | `unsupported_media` **(event)** | Sticker/doc/location | Por ahora solo entiendo texto, audios, fotos y videos 🙏 ¿Me lo escribís o me mandás un audio? | — |
 | `audio_unclear` **(event)** | Voice note with no usable transcript | No te llegué a entender el audio 🙈 ¿Me lo mandás de nuevo o me lo escribís? | — |
 | `audio_too_long` | Voice note over `MAX_AUDIO_MB` | Uy, ese audio es muy largo para mí 😅 ¿Me lo mandás más cortito o me lo escribís? | — |
 | `photo_saved` **(event** `photos_received`**)** | Photo received, no context | ¡Buenísima! La guardo para próximos posts 📸 ¿Armo un post con esta foto? | None: the model asks its one question (as is or a design), which a button would skip. `photo_post:{ids}` is still handled if it arrives |
-| `post_actions` **(fallback)** | After a post's images, when the `post_sent` turn gives no text | 👆 ¿Te gusta? ¿Lo subo o le cambio algo? | `post_approve:{id}` "Aprobar" · `post_change:{id}` "Cambiar" · `post_discard:{id}` "Descartar" |
+| `post_actions` **(fallback)** | After a post's images, when the `post_sent` turn gives no text | 👆 ¿Lo subo así o le cambio algo? | `post_approve:{id}` "Aprobar" · `post_change:{id}` "Cambiar" · `post_discard:{id}` "Descartar" |
 | `retrying` **(event** `retrying`**)** | `[Reintentar]` on `job_failed` | Dale, lo intento de nuevo ⏳ | — |
 | `post_started` **(event)** | `[Sí, otro]` after `[Descartar]` | ¡Dale! Lo armo ⏳ | — |
 | `post_not_started` **(event)** | `[Sí, otro]` that can't start: another post is being made, the daily limit, or the photos expired (kept 30 minutes until T02) | Estoy terminando otro post 🙌 Apenas te lo mande, armamos este. / Por hoy ya armamos todos los diseños que puedo hacer 🙈 Mañana seguimos. / Ya no tengo esas fotos 🙈 ¿Me las mandás de nuevo? | — |
 | `action_failed` **(event)** | A button's database call failed | Uy, se me trabó algo. ¿Me lo mandás de nuevo en un ratito? | — |
+| `reply_failed` **(fallback)** | The Owner's turn failed (an LLM error, a timeout, or tools until `MAX_STEPS`) before any action started | Uy, se me trabó algo. ¿Me lo mandás de nuevo en un ratito? | — |
+| `post_generating` / `publishing` / `noted` **(fallback)** | The Owner's turn failed after an action started (#193): a publish first, then a Post or video made or changed, then a saved or removed note or a Brand Brain change | ¡Dale, lo subo! ⏳ / ¡Dale! Lo armo ⏳ / Anotado ✍️ | — |
+| `video_actions` **(fallback)** | After a Reel arrives, when the model's turn gives no text | 👆 ¿Lo subo así como Reel o le cambio algo? | Same as `post_sent` |
+| `revision_in_progress` **(event)** | [Aprobar] or [Publicar ahora] on a Post whose change is still being made: nothing is approved or published (#193) | Estoy terminando la versión nueva de ese post ⏳ Apenas te llegue, la aprobás. | — |
+| `revision_failed` **(fallback of** `post_failed`**)** | The new version of a Post the Owner asked to change could not be made; the old Post is back as it was | Uy, no me salió el cambio 🙈 El post sigue como estaba. ¿Probamos de nuevo? | — |
 | `photo_too_big` **(event)** | WhatsApp photo over `MAX_PHOTO_MB` | Esa foto es muy pesada 🙈 ¿Me mandás una más liviana? (hasta {max_mb} MB) | — |
 | `photo_too_large` **(event)** | WhatsApp photo over 25 megapixels (refused before decoding) | Esa foto es demasiado grande 🙈 ¿Me mandás una más chica? | — |
 | `video_saved` | Video received, no context, `reel_suitable` | ¡Qué buen video! Lo guardo 🎬 ¿Armo un Reel con este? | `reel_post:{asset_id}` "Sí, armalo" · `noop` "No, guardalo" |
@@ -95,7 +107,7 @@ Priorities: `reel_preview`, `reel_preview_link`, `reel_change_prompt`, `video_sa
 • *Para quién:* parejas y familias que arman su casa
 • *De qué hablamos:* 1) piezas a medida 2) el taller por dentro 3) ideas para tu living
 • *Colores:* verde oliva y madera natural
-• *Promo:* 15% en sillas este finde (la activo cuando me confirmes)
+• *Promo:* 15% en sillas este finde (te pregunto antes de usarla)
 ```
 
 The *Promo* line appears only when the owner answered the onboarding promo question; once Offers exist (F8.6, Could) it is a draft Offer that `brand_ok` activates.
@@ -130,15 +142,17 @@ Bot:   ¡Qué linda! 😍 Ya guardé las fotos. ¿La mostramos como novedad o ti
 Owner: novedad, y que se luzca la madera
 Bot:   Dale, lo armo con la foto del detalle de la veta ⏳
        ...40 s...
-Bot:   [image] 📝 Novedad — "Mesa ratona Roble"
-       Llegó la nueva mesa ratona 🌳 Roble macizo, con la veta a la vista y terminación
-       en aceite natural. Ideal para tu living. Escribinos y te contamos más.
-       #mueblesuruguay #hechoamano
+Bot:   [image] 📝 Novedad — "Mesa ratona nueva"
+       Llegó la nueva mesa ratona 🌳 Madera con la veta a la vista, para que se luzca en
+       tu living. Escribinos y te contamos más.
+       #mueblesuruguay #mesaratona
        [Aprobar] [Cambiar] [Descartar]
 Owner: subila
 Bot:   arriba ✅
 Bot:   ¡Publicado! 🎉 https://www.instagram.com/p/...
 ```
+
+The caption claims no wood type, finish or "hecho a mano": the photo shows none of that and no Product says it. When the photo is linked to a Catalog Product, the drafter may use its description ("enchapada en roble") ([agents.md § Copywriter](../architecture/agents.md#copywriter)).
 
 With a time instead ("me encanta!! subilo mañana a la tarde") the bot schedules it and answers "¡Genial! Sale mañana jueves a las 18:00 ✅" (Should).
 

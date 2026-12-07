@@ -17,11 +17,12 @@ from app.knowledge.db import DbKnowledge
 from app.knowledge.local import LocalKnowledge, load_trend_notes
 from app.llm.client import ChatModel, GeminiChat, StructuredModel
 from app.llm.factory import build_structured
+from app.llm.ledger import MeteredChat, get_ledger
 from app.media.public import PublicImages, PublicVideos
 from app.posts.critic import DesignCritic
 from app.posts.drafts import PostDrafter
 from app.posts.lifecycle import PostLifecycle
-from app.posts.maker import PostMaker
+from app.posts.maker import POST_DEADLINE_S, PostMaker
 from app.posts.publish import PostPublisher, Sleep
 from app.posts.shared_account import SharedAccountGuard
 from app.posts.store import InMemoryPosts
@@ -31,6 +32,7 @@ from app.publishing.mock import MOCK_ACCOUNT_ID
 from app.rendering.base import RendererPort
 from app.rendering.factory import build_renderer
 from app.storage import get_storage
+from app.transcription.factory import build_transcriber
 from app.videogen.base import VideoGenPort
 from app.videogen.factory import build_video_gen
 
@@ -41,13 +43,14 @@ from .events import Notify
 from .history import Compactor, DbHistory, History, InMemoryHistory
 from .library import BrandLibrary
 from .notes import DbNotes, InMemoryNotes, OwnerNotes
-from .onboarding import OnboardingGate
+from .onboarding import EarlyPhotos, OnboardingGate
 from .outbound import FixedReplies
 from .photo_batches import PHOTO_DEBOUNCE_S, PhotoBatches
 from .photo_keeper import PhotoKeeper
 from .photos import InMemoryPhotos, local_now
 from .toolbox import Toolbox
 from .turns import KEEP_ALIVE_S, Turns
+from .voice_notes import VoiceNotes
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +74,7 @@ class ChatParts:
     renderer: RendererPort
     publisher: PublisherPort
     images: PublicImages
+    videos: PublicVideos
     background: BackgroundWork
     public_backend_url: str
     account_id: str | None
@@ -78,6 +82,7 @@ class ChatParts:
     max_photo_mb: int
     max_posts_per_day: int
     max_videos_per_day: int
+    post_deadline_s: float = POST_DEADLINE_S
     history: History = field(default_factory=InMemoryHistory)
     notes: OwnerNotes = field(default_factory=InMemoryNotes)
     # None: the Business knowledge of the history and notes alone, no Brand Brain or Catalog.
@@ -88,7 +93,6 @@ class ChatParts:
     sessions: async_sessionmaker[AsyncSession] | None = None
     # None while VIDEO_GEN_ENABLED is off: no maker, so no tool and no Veo call (ADR 0033).
     video_gen: VideoGenPort | None = None
-    videos: PublicVideos | None = None
     photo_debounce_s: float = PHOTO_DEBOUNCE_S
     keep_alive_s: float = KEEP_ALIVE_S
     publish_sleep: Sleep | None = None
@@ -140,8 +144,9 @@ def build_chat(parts: ChatParts) -> Chat:
         now=parts.now,
         critic=parts.critic,
         background=background,
+        deadline_s=parts.post_deadline_s,
     )
-    public_videos = parts.videos or PublicVideos()
+    public_videos = parts.videos
     public_videos.serve_from(store.video)
     publishing = PostPublisher(
         parts.publisher,
@@ -218,7 +223,7 @@ def build_conversation(
     settings: Settings,
     images: PublicImages,
     publisher: PublisherPort,
-    videos: PublicVideos | None = None,
+    videos: PublicVideos,
 ) -> Conversation:
     match settings.inbound_handler:
         case "chat":
@@ -229,7 +234,11 @@ def build_conversation(
                     "INBOUND_HANDLER=chat needs PUBLIC_BACKEND_URL: WhatsApp fetches the "
                     "post images from it"
                 )
-            model = GeminiChat.from_api_key(settings.gemini_api_key, settings.gemini_chat_model)
+            model = MeteredChat(
+                GeminiChat.from_api_key(settings.gemini_api_key, settings.gemini_chat_model),
+                settings.gemini_chat_model,
+                get_ledger(),
+            )
             account_id = settings.zernio_account_id or (
                 MOCK_ACCOUNT_ID if settings.publisher == "mock" else None
             )
@@ -274,6 +283,7 @@ def build_conversation(
                     assistant_name=settings.assistant_name,
                     max_photo_mb=settings.max_photo_mb,
                     max_posts_per_day=settings.max_posts_per_day,
+                    post_deadline_s=settings.post_deadline_s,
                     max_videos_per_day=settings.max_videos_per_day,
                     history=history,
                     notes=notes,
@@ -288,12 +298,40 @@ def build_conversation(
                     critic=design_critic(settings, model),
                 )
             )
-            if sessions is None:
-                return Conversation(chat.handler, chat.notify)
-            gate = OnboardingGate(
-                chat.handler, sessions, settings.frontend_url, settings.assistant_name
+            # Photos sent before the form are kept as Brand assets, so only with the database and
+            # Storage. Its replies are fixed copy, like the rest of the gate's.
+            early_photos = (
+                EarlyPhotos(
+                    PhotoBatches(
+                        InMemoryPhotos(),
+                        None,
+                        settings.max_photo_mb,
+                        FixedReplies(history),
+                        background=chat.background,
+                    ),
+                    PhotoKeeper(model, sessions, storage),
+                    chat.background,
+                )
+                if sessions and storage
+                else None
             )
-            return Conversation(gate, chat.notify)
+            handler: InboundHandler = (
+                OnboardingGate(
+                    chat.handler,
+                    chat.notify,
+                    sessions,
+                    settings.frontend_url,
+                    settings.assistant_name,
+                    photos=early_photos,
+                )
+                if sessions
+                else chat.handler
+            )
+            # In front of the onboarding gate: a Business name said in a voice note counts too.
+            transcriber = build_transcriber(settings)
+            if transcriber:
+                handler = VoiceNotes(handler, transcriber, settings.max_audio_mb, sessions)
+            return Conversation(handler, chat.notify)
         case "echo":
             # No chat handler: events still reach the Owner, as their fixed text.
             history = DbHistory(get_sessionmaker()) if settings.database_url else InMemoryHistory()
