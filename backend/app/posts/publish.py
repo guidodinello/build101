@@ -174,8 +174,10 @@ class PostPublisher:
 
         A check that errors is tried again at the next interval and never reports a failure.
         A post the provider never gave an id for is asked for with its own idempotency key, which
-        replays the original post instead of publishing another.
+        replays the original post instead of publishing another. A post the provider reported
+        live but whose permalink never came back ends published without a link, not unconfirmed.
         """
+        live: PublishResult | None = None
         try:
             for check, wait_s in enumerate(FOLLOW_UP_WAITS_S, start=1):
                 await self._sleep(wait_s)
@@ -190,8 +192,17 @@ class PostPublisher:
                     logger.info("follow-up %d of post %s: %s", check, post.id, result.status)
                     await self._finish(post, result, channel, notify)
                     return
+                if result.live:
+                    live = result
                 if result.external_post_id:
                     self._posts.publish_pending(post, result.external_post_id)
+            if live is not None:
+                logger.info("post %s live, but no permalink after the last follow-up", post.id)
+                published = PublishResult(
+                    status="published", external_post_id=live.external_post_id
+                )
+                await self._finish(post, published, channel, notify)
+                return
             logger.warning("post %s still unconfirmed after the last follow-up", post.id)
             self._posts.unconfirmed(post)
             await notify(post.sender, PublishUnconfirmed(post.id), channel)
@@ -199,9 +210,10 @@ class PostPublisher:
             self._following.discard((post.sender, post.id))
 
     async def _check(self, post: Post, account_id: str) -> PublishResult:
+        # Every check, not only a replay: Instagram may still fetch the media while it processes.
+        self._serve(post)
         if post.external_post_id:
             return await self._publisher.status(post.external_post_id)
-        self._serve(post)
         return await self._publisher.publish(
             account_id, post.caption, self._media(post), idempotency_key=post.idempotency_key
         )

@@ -357,6 +357,7 @@ def _post_result(body: _PostBody) -> PublishResult:
             status="pending",
             external_post_id=post_id,
             error="published, but Zernio has no permalink yet",
+            live=True,
         )
     if status in STATUSES_FAILED:
         reason = target.error_message or body.error or f"post status {status!r}"

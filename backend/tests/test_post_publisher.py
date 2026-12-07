@@ -751,3 +751,49 @@ async def test_two_posts_still_processing_are_followed_independently() -> None:
 
 async def drop_event(sender: str, event: object, channel: object) -> None:
     """A notify for tests that don't look at the messages."""
+
+
+LIVE_NO_LINK = PublishResult(
+    status="pending", external_post_id="ext-1", error="no permalink yet", live=True
+)
+
+
+async def test_a_post_live_whose_link_never_comes_ends_published_not_unconfirmed() -> None:
+    rig = processing_rig([LIVE_NO_LINK], LIVE)
+    post = rig.add_post("p1")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert (post.status, post.permalink) == ("published", None)
+    assert rig.publisher.checked == ["ext-1"] * len(FOLLOW_UP_WAITS_S)
+    assert rig.said[-1] == LIVE.text
+
+
+class BusyInstancePublisher(FakePublisher):
+    """Newer images keep arriving between checks; records whether the post's image was served."""
+
+    def __init__(self, images: PublicImages, path: str) -> None:
+        super().__init__(results=[STILL_PENDING], statuses=[STILL_PENDING, LIVE_NOW])
+        self.images, self.path, self.served = images, path, []
+
+    async def status(self, external_post_id: str) -> PublishResult:
+        token = self.path.removeprefix("/media/").removesuffix(".jpg")
+        self.served.append(self.images.get(token) is not None)
+        for _ in range(3):
+            self.images.add(b"newer")
+        return await super().status(external_post_id)
+
+
+async def test_a_post_still_processing_keeps_its_media_served_at_every_check() -> None:
+    rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, LIVE]), max_images=2)
+    post = rig.add_post("p1")
+    rig.publisher = rig.publishing._publisher = BusyInstancePublisher(
+        rig.images, post.images[0].path
+    )
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert rig.publisher.served == [True, True]
+    assert post.status == "published"

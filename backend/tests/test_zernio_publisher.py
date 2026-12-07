@@ -443,6 +443,7 @@ async def test_published_that_never_gets_a_permalink_is_pending_without_raising(
     result = await publisher.publish(ACCOUNT_ID, "x", IMAGE)
 
     assert result.status == "pending"
+    assert result.live
     assert result.permalink is None
     assert len(posts(requests, "POST")) == 1
 
