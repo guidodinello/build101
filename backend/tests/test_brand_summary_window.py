@@ -1,12 +1,13 @@
 """The brand summary and WhatsApp's 24 h window (#204)."""
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.channels.base import ChannelPort, InboundMessage
@@ -15,7 +16,7 @@ from app.conversation.brand import BrandFlow
 from app.conversation.brand_summary import window_open
 from app.conversation.events import BrandSummaryReady
 from app.conversation.history import DbHistory
-from app.conversation.onboarding import OnboardingGate
+from app.conversation.onboarding import OnboardingGate, written_at
 from app.conversation.outbound import FixedReplies
 from app.copy import messages_es
 from app.db.models import BrandBrainVersion, Business
@@ -36,6 +37,37 @@ def test_the_window_is_24_hours_from_the_last_message() -> None:
     assert window_open(now - timedelta(hours=23, minutes=59), now)
     assert not window_open(now - timedelta(hours=24), now)
     assert not window_open(None, now)
+
+
+def message_at(timestamp: int | None) -> InboundMessage:
+    return InboundMessage(
+        message_id="wamid.T",
+        sender=PHONE,
+        phone_number_id="123",
+        kind="text",
+        text="hola",
+        timestamp=timestamp,
+        raw={},
+    )
+
+
+def test_a_message_is_written_when_whatsapp_says() -> None:
+    sent = datetime(2026, 10, 28, 12, tzinfo=UTC)
+
+    assert written_at(message_at(int(sent.timestamp()))) == sent
+
+
+@pytest.mark.parametrize(
+    "timestamp",
+    [10**20, -(10**20), int((datetime.now(UTC) + timedelta(days=30)).timestamp())],
+    ids=["too-big", "too-small", "future"],
+)
+def test_a_timestamp_out_of_range_or_in_the_future_counts_as_now(timestamp: int) -> None:
+    before = datetime.now(UTC)
+
+    written = written_at(message_at(timestamp))
+
+    assert before <= written <= datetime.now(UTC)
 
 
 def test_failure_codes_are_read_wherever_the_errors_array_is() -> None:
@@ -272,3 +304,34 @@ async def test_a_summary_whose_send_failed_goes_out_with_the_next_message(rig: R
 
     assert rig.summaries() == [SUMMARY_TEXT]
     assert await rig.summary_sent()
+
+
+@requires_db
+async def test_a_send_cut_off_midway_leaves_the_summary_pending(rig: Rig) -> None:
+    class DiesMidSend(FakeChannel):
+        async def send_buttons(self, to: str, body: str, buttons: Any, **headers: Any) -> str:
+            # The process stops here: a deploy restart, a crash, a call that never returns.
+            raise asyncio.CancelledError
+
+    rig.chat.channel = DiesMidSend()
+    await add_business(rig, datetime.now(UTC))
+
+    with pytest.raises(asyncio.CancelledError):
+        await rig.generate()
+
+    assert not await rig.summary_sent()
+
+
+@requires_db
+async def test_an_unreadable_stored_brand_still_lets_the_message_through(rig: Rig) -> None:
+    await add_business(rig, datetime.now(UTC) - timedelta(days=2))
+    await rig.generate()
+    async with rig.sessions() as db:
+        await db.execute(update(BrandBrainVersion).values(data={"not": "a brand"}))
+        await db.commit()
+
+    await rig.write("Listo")
+
+    assert rig.summaries() == []
+    assert not await rig.summary_sent()
+    assert len(rig.chat.handled) == 1

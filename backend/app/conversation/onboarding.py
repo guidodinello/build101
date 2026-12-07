@@ -163,10 +163,17 @@ class OnboardingGate:
 
 
 def written_at(message: InboundMessage) -> datetime:
-    """When the Owner sent `message`: WhatsApp's timestamp, or now when it has none."""
+    """When the Owner sent `message`: WhatsApp's timestamp, or now when it has none.
+
+    Never later than now, so a future-dated timestamp can't hold the 24 h window open, and now
+    when the timestamp is out of `datetime`'s range."""
+    now = datetime.now(UTC)
     if message.timestamp is None:
-        return datetime.now(UTC)
-    return datetime.fromtimestamp(message.timestamp, UTC)
+        return now
+    try:
+        return min(datetime.fromtimestamp(message.timestamp, UTC), now)
+    except (OverflowError, OSError, ValueError):
+        return now
 
 
 def _later(recorded: datetime | None, written: datetime) -> datetime:

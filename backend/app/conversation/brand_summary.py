@@ -10,7 +10,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agents.schemas import BrandBrain
@@ -48,8 +48,9 @@ async def send_pending_summary(
 ) -> bool:
     """Send the latest summary with its buttons if it hasn't gone out; True when it went out now.
 
-    The version is marked sent before the send, under its row lock, so two callers (the brand job
-    and the Owner's next message) can't both send it; a send that fails clears the mark again.
+    The version's row lock is held across the send, so two callers (the brand job and the Owner's
+    next message) can't both send it, and it is marked sent only once the send went out. A crash
+    mid-send leaves it unsent (at worst sent twice), never marked sent without reaching the Owner.
     """
     async with sessions() as db:
         version = await db.scalar(
@@ -66,26 +67,20 @@ async def send_pending_summary(
             or state_of(business) != OnboardingState.AWAITING_BRAND_CONFIRMATION
         ):
             return False
+        owner_phone = business.owner_phone
+        try:
+            brain = BrandBrain.model_validate(version.data)
+            event = BrandSummaryReady(business.name or brain.business_name, brain.whatsapp_summary)
+            await notify(owner_phone, event, channel)
+        except Exception:
+            # Whatever failed (the stored brand, the history, the send), the summary waits for
+            # the Owner's next message.
+            logger.warning(
+                "brand summary for %s not sent; it waits for the next message",
+                mask(owner_phone),
+                exc_info=True,
+            )
+            return False
         version.summary_sent_at = datetime.now(UTC)
         await db.commit()
-        owner_phone, name = business.owner_phone, business.name
-    brain = BrandBrain.model_validate(version.data)
-    event = BrandSummaryReady(name or brain.business_name, brain.whatsapp_summary)
-    try:
-        await notify(owner_phone, event, channel)
-    except Exception:
-        # Whatever failed (the history, the send), the summary waits for the Owner's next message.
-        logger.warning(
-            "brand summary for %s not sent; it waits for the next message",
-            mask(owner_phone),
-            exc_info=True,
-        )
-        async with sessions() as db:
-            await db.execute(
-                update(BrandBrainVersion)
-                .where(BrandBrainVersion.id == version.id)
-                .values(summary_sent_at=None)
-            )
-            await db.commit()
-        return False
     return True
