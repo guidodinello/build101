@@ -51,6 +51,8 @@ It needs `GEMINI_API_KEY` from a project with billing (Google Search grounding i
 
 ## Deploy
 
+When something breaks for an Owner (the bot goes quiet, a Post doesn't arrive, a deploy fails), start from the [pilot support runbook](../docs/operations/runbook.md).
+
 The backend runs on Railway ([ADR 0017](../docs/decisions/0017-backend-host-railway.md)): project `build101`, service `backend`, environment `production`, one replica in `us-east4-eqdc4a` (Virginia; Railway has no South America region). The image is built from [`Dockerfile`](Dockerfile): two stages, uv with `--frozen`, non-root, one uvicorn worker on `0.0.0.0:$PORT` ([ADR 0005](../docs/decisions/0005-single-instance-in-process-jobs.md)).
 
 ### How it deploys
@@ -145,7 +147,7 @@ Redeploy the previous deployment from the Railway dashboard (service, Deployment
 
 ### One instance
 
-State kept in memory is lost on every deploy or restart: the progress of jobs still running at the shutdown deadline, or when the process dies (the brand job and photo analyses start over once, [#178](https://github.com/guidodinello/build101/issues/178)), the webhook dedupe store when there is no `DATABASE_URL` (with one it is the `inbound_deliveries` table), served post images (`/media/*.jpg`) and the in-memory photo and post stores. The orchestrator's history, its conversation summary and the Owner's notes are in Postgres ([ADR 0028](../docs/decisions/0030-orchestrator-memory-and-context.md)), and so are the chat photos once kept as Brand assets. Keep one replica ([ADR 0005](../docs/decisions/0005-single-instance-in-process-jobs.md)).
+State kept in memory is lost on every deploy or restart: the progress of jobs still running at the shutdown deadline, or when the process dies (the brand job and photo analyses start over once, [#178](https://github.com/guidodinello/build101/issues/178)), the webhook dedupe store when there is no `DATABASE_URL` (with one it is the `inbound_deliveries` table), served post images (`/media/*.jpg`) and the in-memory photo and post stores. The orchestrator's history, its conversation summary and the Owner's notes are in Postgres ([ADR 0030](../docs/decisions/0030-orchestrator-memory-and-context.md)), and so are the chat photos once kept as Brand assets. Keep one replica ([ADR 0005](../docs/decisions/0005-single-instance-in-process-jobs.md)).
 
 ### Switching WhatsApp between Railway and local development
 
