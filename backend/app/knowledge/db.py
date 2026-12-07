@@ -2,6 +2,7 @@
 
 import logging
 import uuid
+from datetime import date
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -49,13 +50,19 @@ async def active_products(
 
 
 async def latest_brand_brain(db: AsyncSession, business_id: uuid.UUID) -> BrandBrain | None:
-    row = await db.scalar(
+    row = await latest_brand_version(db, business_id)
+    return BrandBrain.model_validate(row.data) if row else None
+
+
+async def latest_brand_version(
+    db: AsyncSession, business_id: uuid.UUID
+) -> BrandBrainVersion | None:
+    return await db.scalar(
         select(BrandBrainVersion)
         .where(BrandBrainVersion.business_id == business_id)
         .order_by(BrandBrainVersion.version.desc())
         .limit(1)
     )
-    return BrandBrain.model_validate(row.data) if row else None
 
 
 def niche_of(business: Business) -> Niche:
@@ -78,6 +85,11 @@ async def latest_trend_notes(db: AsyncSession, business: Business) -> str | None
     """The trend notes of the Business's niche, from its latest report; None before the first."""
     report = await latest_niche_report(db, niche_of(business).id)
     return trend_notes(report) if report else None
+
+
+def offer_since(preferences: dict[str, object]) -> date | None:
+    since = preferences.get("current_offer_since")
+    return date.fromisoformat(since) if isinstance(since, str) else None
 
 
 class DbKnowledge:
@@ -126,7 +138,7 @@ class DbKnowledge:
             business = await business_of(db, sender)
             if business is None:
                 return BusinessKnowledge()
-            brand = await latest_brand_brain(db, business.id)
+            version = await latest_brand_version(db, business.id)
             products = await active_products(db, business.id, MAX_PRODUCTS)
             rows = await db.scalars(
                 select(OwnerNote)
@@ -145,6 +157,7 @@ class DbKnowledge:
             website=business.website,
             instagram_handle=business.instagram_handle,
             current_offer=preferences.get("current_offer"),
+            current_offer_since=offer_since(preferences),
             onboarding_state=state_of(business),
             awaiting=awaiting(business),
         )
@@ -156,9 +169,10 @@ class DbKnowledge:
         ]
         return BusinessKnowledge(
             facts,
-            brand,
-            catalog,
-            notes,
+            BrandBrain.model_validate(version.data) if version else None,
+            brand_summary_sent=version is not None and version.summary_sent_at is not None,
+            catalog=catalog,
+            notes=notes,
             summary=business.conversation_summary,
             trend_notes=trends,
         )
