@@ -77,10 +77,13 @@ class PreviousPost:
     change: str | None  # the Owner's change, when it isn't already in the new brief
 
 
-def tuteo_note(forms: list[str]) -> str:
+def tuteo_note(forms: list[str], draft: BaseModel) -> str:
+    """The rewrite request, with the first draft, so the model edits it instead of starting over."""
     return (
-        f'Your draft used tuteo ({", ".join(forms)}). Rewrite it with "vos" '
-        "(tenés, querés, mirá, escribinos), changing nothing else."
+        f'Your draft below used tuteo ({", ".join(forms)}). Rewrite it with "vos" '
+        "(tenés, querés, mirá, escribinos), changing nothing else: keep every other word, "
+        "figure, product, hashtag and slide as it is.\n\n"
+        + tagged("draft", draft.model_dump(mode="json"))
     )
 
 
@@ -114,7 +117,7 @@ class PostDrafter:
             return draft
         logger.warning("post draft in tuteo (%s), asking for one rewrite", ", ".join(forms))
         retried = await model.structured(
-            AGENT, system, [*content, text_content(tuteo_note(forms))], schema, "medium"
+            AGENT, system, [*content, text_content(tuteo_note(forms, draft))], schema, "medium"
         )
         if left := tuteo_forms(*written(retried)):
             logger.warning("post draft still in tuteo (%s)", ", ".join(left))
@@ -248,7 +251,11 @@ def copy_text(draft: PostCopy) -> list[str]:
 
 
 def design_text(draft: CarouselDraft) -> list[str]:
-    slides = [text for slide in draft.slides for text in (slide.kicker, slide.headline, slide.body)]
+    slides = [
+        text
+        for slide in draft.slides
+        for text in (slide.kicker, slide.headline, slide.body, *slide.items)
+    ]
     return [draft.caption, *draft.hashtags, *slides]
 
 
