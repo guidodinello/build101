@@ -71,6 +71,7 @@ def rig(sessions: async_sessionmaker[AsyncSession]) -> Rig:
     keeper = PhotoKeeper(model, sessions, storage)
     gate = OnboardingGate(
         chat,
+        events,
         sessions,
         FRONTEND,
         ASSISTANT,
@@ -113,6 +114,20 @@ async def test_a_photo_while_waiting_for_the_name_is_kept_and_asks_for_it(rig: R
     assert rig.replies() == [messages_es.photos_kept_ask_name(1)]
     business = await rig.business()
     assert (business.onboarding_state, business.name) == ("awaiting_name", "Muebles Ramírez")
+
+
+async def test_a_photo_records_when_the_owner_last_wrote(rig: Rig) -> None:
+    await add_business(rig, "awaiting_web_form")
+
+    await rig.send(photo())
+
+    assert (await rig.business()).last_inbound_at is not None
+
+
+async def test_photos_that_open_the_conversation_record_when_the_owner_wrote(rig: Rig) -> None:
+    await rig.send(photo())
+
+    assert (await rig.business()).last_inbound_at is not None
 
 
 async def test_a_photo_while_waiting_for_the_form_is_kept_and_points_to_the_wizard(

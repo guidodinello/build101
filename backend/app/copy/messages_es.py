@@ -10,8 +10,9 @@ module holds only:
   `JOB_FAILED` for a failed job and `BRAND_GENERATING`;
 - text sent directly, outside the chat: Flow 1 before the web form (`welcome`, `name_ack_link`,
   `link_reminder`, the `photos_kept*` replies to early photos, the `OnboardingGate`, an
-  exception recorded in ADR 0026), and `waitlist` to a number not on the pilot list (the
-  `PilotGate`, #186);
+  exception recorded in ADR 0026), `waitlist` to a number not on the pilot list (the
+  `PilotGate`, #186), and the sender limit's `RATE_LIMITED` and `photos_not_received` (#106,
+  #162);
 - labels, not conversation: `carousel_slide`.
 """
 
@@ -20,6 +21,7 @@ UNSUPPORTED_MEDIA = (
     "Por ahora solo entiendo texto, audios, fotos y videos 🙏 ¿Me lo escribís o me mandás un audio?"
 )
 AUDIO_UNCLEAR = "No te llegué a entender el audio 🙈 ¿Me lo mandás de nuevo o me lo escribís?"
+AUDIO_TOO_LONG = "Ese audio es muy largo para mí 🙈 ¿Me mandás uno más corto o me lo escribís?"
 REPLY_FAILED = "Uy, se me trabó algo. ¿Me lo mandás de nuevo en un ratito?"
 STILL_WORKING = "Un segundo, ya te respondo ⏳"
 RATE_LIMITED = "Me llegaron muchos mensajes juntos 🙈 Dame un minuto y seguimos."
@@ -129,6 +131,14 @@ def link_reminder(url: str) -> str:
 
 def photo_too_big(max_mb: int) -> str:
     return f"Esa foto es muy pesada 🙈 ¿Me mandás una más liviana? (hasta {max_mb} MB)"
+
+
+def photos_not_received(count: int) -> str:
+    if count == 1:
+        return "No me llegó 1 foto, eran demasiadas juntas 🙈 Esperá un minuto y reenviámela."
+    return (
+        f"No me llegaron {count} fotos, eran demasiadas juntas 🙈 Esperá un minuto y reenviámelas."
+    )
 
 
 def published(permalink: str) -> str:
