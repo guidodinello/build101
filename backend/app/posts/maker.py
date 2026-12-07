@@ -290,8 +290,19 @@ class PostMaker:
             if counted_on is not None and not delivered:
                 self._give_back_design(sender, counted_on)
             event = PostFailed(
-                post_id, args.style, tuple(photo.id for photo in photos), args.brief, reason
+                post_id,
+                args.style,
+                tuple(photo.id for photo in photos),
+                args.brief,
+                reason,
+                len(delivered),
             )
+        except asyncio.CancelledError:
+            # Shutdown cancelled it: no Owner message now, but a design that never reached them
+            # still doesn't use up one of their daily designs.
+            if counted_on is not None and not delivered:
+                self._give_back_design(sender, counted_on)
+            raise
         finally:
             self._generating.discard(sender)
         # After the guard is released, and outside the try: a failing notify must not report a

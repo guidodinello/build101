@@ -960,7 +960,27 @@ async def test_a_design_that_reached_the_owner_in_part_still_counts(
     await background.join()
 
     assert [type(event) for event in events] == [PostFailed]
+    assert "1 of its images already reached the Owner" in events[0].note()
+    assert "Nothing reached the Owner" not in events[0].note()
     assert posts.create_post(SENDER, design, FakeChannel(), drop) == {"error": "daily_limit"}
+
+
+async def test_a_design_cancelled_at_shutdown_gives_back_the_daily_design(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
+    image_gen = CountingImageGen(gate=asyncio.Event())
+    events: list[Event] = []
+    posts, background = maker(model, image_gen, photos, max_posts_per_day=1)
+    design = {"brief": "m", "asset_ids": ["f1"], "style": "design"}
+
+    posts.create_post(SENDER, design, FakeChannel(), recorder(events))
+    while not image_gen.calls:
+        await asyncio.sleep(0)
+    await background.stop()
+
+    assert events == []
+    assert posts.create_post(SENDER, design, FakeChannel(), drop)["status"] == "generating"
 
 
 def slide_fix(index: int, **changes: object) -> SlideReview:
