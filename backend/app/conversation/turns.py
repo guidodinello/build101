@@ -19,6 +19,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.background import BackgroundWork
 from app.channels.base import ChannelError, ChannelPort
 from app.channels.inbound import mark_read, mask
+from app.conversation import commercial_dates
+from app.conversation.commercial_dates import WEEKDAYS
 from app.copy import messages_es
 from app.knowledge.base import Knowledge
 from app.llm.client import (
@@ -73,7 +75,6 @@ STARTED_ACTIONS = (
     (frozenset({"create_post", "revise_post", "create_video"}), messages_es.POST_GENERATING),
     (frozenset({"remember", "forget", "update_brand"}), messages_es.NOTED),
 )
-WEEKDAYS = ("lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo")
 
 
 @cache
@@ -471,6 +472,8 @@ def context_block(
     if attached:
         lines.append(f"Attached below, in this order: {', '.join(photo.id for photo in attached)}")
     block = f"<now>{local_time(now)}</now>\n" if now else ""
+    if now and (dates := commercial_dates.render(now)):
+        block += f"<upcoming_dates>\n{dates}\n</upcoming_dates>\n"
     block += "<recent_photos>\n" + "\n".join(lines) + "\n</recent_photos>"
     # A photo sent in the chat is also a Brand asset: list it once, as recent.
     listed = {photo.asset_id for photo in recent if photo.asset_id}
