@@ -201,6 +201,11 @@ class Ledger:
         try:
             async with sessions() as db, db.begin():
                 await db.execute(insert(AgentRun), await _rows(db, batch))
+        except asyncio.CancelledError:
+            # Cancelled at the shutdown deadline: the transaction rolled back, so the batch goes
+            # back for the lifespan's last `write` instead of vanishing unlogged.
+            self._pending[:0] = batch
+            raise
         except Exception:
             # The ledger's boundary: a lost batch must never reach a turn or a job.
             logger.exception("could not write %d agent runs, dropped", len(batch))

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 from datetime import UTC, date, datetime
@@ -295,6 +296,22 @@ async def test_a_failed_write_is_logged_and_dropped(caplog: pytest.LogCaptureFix
 
     assert ledger.pending() == []
     assert "could not write 1 agent runs" in caplog.text
+
+
+class CancelledSessions:
+    def __call__(self) -> Any:
+        raise asyncio.CancelledError
+
+
+async def test_a_cancelled_write_keeps_its_runs_for_the_next_write() -> None:
+    ledger = open_ledger()
+    run = run_of("orchestrator", Scope(sender=SENDER))
+    ledger.record(run)
+
+    with pytest.raises(asyncio.CancelledError):
+        await ledger.write(CancelledSessions())  # type: ignore[arg-type]
+
+    assert ledger.pending() == [run]
 
 
 @requires_db
