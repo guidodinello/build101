@@ -86,7 +86,7 @@ class _Turn:
     with_photos: bool  # refresh the library, attach the unseen photos, keep the Owner posted
     owner_request: bool  # whether the tools that act on the Owner's words are allowed
     thinking: ThinkingLevel
-    message_id: str
+    message_id: str | None  # the Owner's message the typing indicator marks; None for an event
 
 
 class Turns:
@@ -150,6 +150,19 @@ class Turns:
         await self._remember(sender, past, [turn.stored, *steps], reply, offered=None)
         return reply
 
+    def note_sent(self, sender: str, message_id: str) -> None:
+        self._lifecycle.note_sent(sender, message_id)
+
+    async def reaction(
+        self, sender: str, emoji: str | None, target_message_id: str | None, channel: ChannelPort
+    ) -> None:
+        """Apply a yes reaction only to the exact message that most recently asked to publish."""
+        approval = self._lifecycle.reaction_approval(
+            sender, emoji, target_message_id, self._photos.recent(sender)
+        )
+        if approval.post_id:
+            self._toolbox.approve_reaction(sender, approval.post_id, approval, channel, self.notify)
+
     async def notify(self, sender: str, event: Event, channel: ChannelPort) -> None:
         """The model's own message about `event` (ADR 0026), under the sender's history lock.
 
@@ -169,7 +182,7 @@ class Turns:
             logger.exception("%s event failed for %s", type(event).__name__, mask(sender))
 
     async def event_turn(
-        self, sender: str, event: Event, channel: ChannelPort, message_id: str = ""
+        self, sender: str, event: Event, channel: ChannelPort, message_id: str | None = None
     ) -> None:
         """Answer `event` with one model turn; the caller holds the sender's lock.
 
@@ -214,7 +227,8 @@ class Turns:
             # The link is data, not copy: it reaches the Owner exactly, whatever the model wrote.
             text = f"{text}\n{event.permalink}"
         await self._remember(sender, past, [step, *steps], text, offered_post(event))
-        await send(channel, sender, text, event)
+        sent_id = await send(channel, sender, text, event)
+        self.note_sent(sender, sent_id)
 
     async def _run(
         self, sender: str, past: list[Step], turn: _Turn, channel: ChannelPort
@@ -271,7 +285,8 @@ class Turns:
         told = user_step(f'{event.note()}\nThe Owner was told: "{text}"')
         await self._history_extend(sender, past, [told])
         self._lifecycle.note_reply(sender, text, offered_post(event))
-        await send(channel, sender, text, event)
+        sent_id = await send(channel, sender, text, event)
+        self.note_sent(sender, sent_id)
 
     async def _converse(
         self, sender: str, past: list[Step], current: Step, turn: _Turn, channel: ChannelPort
@@ -300,7 +315,7 @@ class Turns:
 
     async def _system_for(self, sender: str) -> str:
         """The instructions, then what the model knows about this Business (ADR 0030)."""
-        known = render(await self._knowledge.of(sender))
+        known = render(await self._knowledge.of(sender), self._now().date())
         return f"{self._system}\n\n{known}" if known else self._system
 
     async def _remember(
@@ -337,7 +352,7 @@ class Turns:
         self._photos.set_logo(sender, logo)
 
     async def _keep_owner_posted(
-        self, sender: str, message_id: str, looking_at_photos: bool, channel: ChannelPort
+        self, sender: str, message_id: str | None, looking_at_photos: bool, channel: ChannelPort
     ) -> None:
         """A slow turn gets one "ya te digo" message, then the typing indicator again."""
         await asyncio.sleep(self._keep_alive_s)
@@ -347,7 +362,7 @@ class Turns:
             await channel.send_text(sender, holding)
         except ChannelError:
             logger.warning("holding message failed for %s", mask(sender), exc_info=True)
-        while True:
+        while message_id is not None:
             await mark_read(message_id, channel)
             await asyncio.sleep(self._keep_alive_s)
 
