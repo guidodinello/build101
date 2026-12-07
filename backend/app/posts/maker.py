@@ -13,19 +13,23 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.agents.schemas import BrandBrain
 from app.background import BackgroundWork
 from app.carousel.generator import CarouselGenerator
-from app.carousel.schemas import MAX_SLIDES
+from app.carousel.schemas import MAX_SLIDES, CarouselBrief, CarouselCopy
 from app.channels.base import ChannelPort
 from app.channels.inbound import mask
 from app.conversation.events import Event, Notify, PostFailed, PostFailure, PostSent
+from app.conversation.outbound import WHATSAPP_CAPTION_MAX
 from app.conversation.photos import InMemoryPhotos, Photo, local_now
 from app.copy import messages_es
 from app.imagegen.base import ImageGenError, ImageGenPort
 from app.knowledge.base import BusinessKnowledge, Knowledge
-from app.media.images import add_logo, to_post_image
+from app.llm.client import LLMError
+from app.llm.ledger import scoped
+from app.media.images import UnreadableImage, add_logo, decode, to_post_image
 from app.media.public import PublicImages
-from app.rendering.base import RendererError, RendererPort
+from app.rendering.base import RenderedSlide, RendererError, RendererPort
 from app.rendering.slides import render_slides
 
+from .critic import DesignCritic, Revision, changed, revise
 from .drafts import PostDrafter, PreviousPost
 from .lifecycle import PostLifecycle
 from .store import Post, PostImage
@@ -33,7 +37,6 @@ from .store import Post, PostImage
 logger = logging.getLogger(__name__)
 
 MIN_SLIDES = 2
-WHATSAPP_CAPTION_MAX = 1024
 # Everything before sending (knowledge, copy, scenes, render, waiting for an image slot) must fit
 # in this; past it the Post fails and the Owner can ask again (BUG-13)
 POST_DEADLINE_S = 240.0
@@ -95,6 +98,7 @@ class PostMaker:
         max_posts_per_day: int,
         knowledge: Knowledge | None = None,
         now: Callable[[], datetime] = local_now,
+        critic: DesignCritic | None = None,
         *,
         background: BackgroundWork,
         deadline_s: float = POST_DEADLINE_S,
@@ -109,6 +113,7 @@ class PostMaker:
         self._max_posts_per_day = max_posts_per_day
         self._knowledge = knowledge
         self._now = now
+        self._critic = critic
         self._generating: set[str] = set()
         self._designs_today: dict[str, tuple[date, int]] = {}
         self._background = background
@@ -202,12 +207,13 @@ class PostMaker:
             photo.used = True
         post_id = uuid.uuid4().hex[:8]
         counted_on = today if generates else None
-        self._background.start(
-            self._generate(
-                sender, post_id, args, photos, logo, channel, notify, remake, counted_on
-            ),
-            f"post {post_id} for {mask(sender)}",
-        )
+        with scoped(post_id=post_id):
+            self._background.start(
+                self._generate(
+                    sender, post_id, args, photos, logo, channel, notify, remake, counted_on
+                ),
+                f"post {post_id} for {mask(sender)}",
+            )
         return {"post_id": post_id, "status": "generating"}
 
     async def _generate(
@@ -241,6 +247,7 @@ class PostMaker:
                         [note.text for note in known.notes],
                         remake,
                         known.trend_notes,
+                        [item.price for item in known.catalog if item.price],
                         steps,
                     )
             except TimeoutError as exc:
@@ -312,6 +319,7 @@ class PostMaker:
         notes: list[str] | None = None,
         remake: Remake | None = None,
         trend_notes: str | None = None,
+        prices: list[str] | None = None,
         steps: dict[str, float] | None = None,
     ) -> RenderedPost:
         """The post's images in order (one per photo, unless a design asks for a slide count).
@@ -324,7 +332,9 @@ class PostMaker:
         previous = remake.previous if remake else None
         if remake is not None and remake.images is not None:
             with timed(steps, "copy"):
-                copy = await self._drafter.recaption(references, remake.previous, brand, notes)
+                copy = await self._drafter.recaption(
+                    references, remake.previous, brand, notes, prices
+                )
             return RenderedPost(
                 remake.images,
                 post_text(copy.caption, copy.hashtags),
@@ -334,9 +344,9 @@ class PostMaker:
         if args.style == "photos":
             with timed(steps, "copy"):
                 copy = await self._drafter.copy(
-                    args.brief, references, brand, notes, previous, trend_notes
+                    args.brief, references, brand, notes, previous, trend_notes, prices
                 )
-            images = [await asyncio.to_thread(to_post_image, data) for data in references]
+            images = [await decode(to_post_image, data) for data in references]
             return RenderedPost(
                 await with_logo(images, logo), post_text(copy.caption, copy.hashtags), headlines=[]
             )
@@ -352,22 +362,40 @@ class PostMaker:
                 notes,
                 previous,
                 trend_notes,
+                prices,
             )
         style_prompt = brief.style_prompt
         one_per_photo = len(photos) == count
+        slide_references = (
+            {n: [data] for n, data in enumerate(references, start=1)} if one_per_photo else None
+        )
+        generator = CarouselGenerator(self._image_gen)
         with timed(steps, "scenes"):
-            scenes = await CarouselGenerator(self._image_gen).generate(
-                copy,
-                brief,
-                references,
-                slide_references={n: [data] for n, data in enumerate(references, start=1)}
-                if one_per_photo
-                else None,
-            )
+            scenes = await generator.generate(copy, brief, references, slide_references)
         with timed(steps, "render"):
-            images = await render_slides(self._renderer, copy, brief, scenes, brand, logo)
+            rendered = await render_slides(self._renderer, copy, brief, scenes, brand, logo)
+        with timed(steps, "review"):
+            revision = await reviewed(self._critic, copy, brief, rendered) if self._critic else None
+            if revision is not None:
+                try:
+                    if revision.new_scenes:
+                        scenes = await generator.redo(
+                            copy,
+                            revision.brief,
+                            references,
+                            scenes,
+                            revision.new_scenes,
+                            slide_references,
+                        )
+                    rendered = await render_slides(
+                        self._renderer, copy, revision.brief, scenes, brand, logo
+                    )
+                except (ImageGenError, RendererError):
+                    logger.exception(
+                        "applying the design review failed, the post goes out as first rendered"
+                    )
         return RenderedPost(
-            images,
+            [slide.image for slide in rendered],
             post_text(copy.caption, copy.hashtags),
             headlines=[slide.headline for slide in copy.slides],
             style_prompt=style_prompt,
@@ -467,6 +495,26 @@ def step_times(steps: dict[str, float]) -> str:
     return ", ".join(f"{step} {seconds:.1f}s" for step, seconds in steps.items()) or "no steps"
 
 
+async def reviewed(
+    critic: DesignCritic, copy: CarouselCopy, brief: CarouselBrief, rendered: list[RenderedSlide]
+) -> Revision | None:
+    """The critic's fixes, or None when it asks for none; a failed review keeps the post."""
+    try:
+        review = await critic.review(copy, brief, rendered)
+    except (LLMError, UnreadableImage):
+        logger.exception("design review failed, the post goes out as rendered")
+        return None
+    revision = revise(brief, review)
+    logger.info(
+        "design review: %d of %d slides to fix, %d new scenes: %s",
+        len(review.fixes),
+        len(rendered),
+        len(revision.new_scenes),
+        [(fix.index, fix.problems) for fix in review.fixes],
+    )
+    return revision if changed(brief, revision) else None
+
+
 def previous_post(post: Post, change: str | None) -> PreviousPost:
     return PreviousPost(post.brief, post.caption, post.headlines, post.style_prompt, change)
 
@@ -474,7 +522,7 @@ def previous_post(post: Post, change: str | None) -> PreviousPost:
 async def with_logo(images: list[bytes], logo: bytes | None) -> list[bytes]:
     if logo is None:
         return images
-    return [await asyncio.to_thread(add_logo, image, logo) for image in images]
+    return [await decode(add_logo, image, logo) for image in images]
 
 
 def post_text(caption: str, hashtags: list[str]) -> str:

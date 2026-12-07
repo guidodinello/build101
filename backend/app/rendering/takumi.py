@@ -4,12 +4,14 @@ import random
 from typing import Any, Self
 
 import httpx
+from pydantic import ValidationError
 
-from .base import RendererError, SlideRender
+from .base import RenderedSlide, RendererError, RenderReport, SlideRender
 
 logger = logging.getLogger(__name__)
 
 RENDER_PATH = "/api/render"
+REPORT_HEADER = "x-render-report"
 # A slide renders in tens of milliseconds; the margin covers a cold start of the Vercel function
 REQUEST_TIMEOUT_S = 30.0
 ERROR_BODY_CHARS = 300
@@ -47,7 +49,7 @@ class TakumiRenderer:
         )
         return cls(client, retry_pause)
 
-    async def render(self, slide: SlideRender) -> bytes:
+    async def render(self, slide: SlideRender) -> RenderedSlide:
         body = slide.model_dump(mode="json")
         try:
             return await self._post(body)
@@ -56,7 +58,7 @@ class TakumiRenderer:
             await asyncio.sleep(random.uniform(*self._retry_pause))
             return await self._post(body)
 
-    async def _post(self, body: dict[str, Any]) -> bytes:
+    async def _post(self, body: dict[str, Any]) -> RenderedSlide:
         try:
             response = await self._client.post(RENDER_PATH, json=body)
         except httpx.TimeoutException as exc:
@@ -70,4 +72,16 @@ class TakumiRenderer:
             )
         if response.headers.get("content-type") != "image/jpeg":
             raise RendererError(f"renderer answered {response.headers.get('content-type')}")
-        return response.content
+        return RenderedSlide(image=response.content, report=report(response.headers))
+
+
+def report(headers: httpx.Headers) -> RenderReport | None:
+    """The renderer's measurements; a missing or unreadable report never fails the slide."""
+    raw = headers.get(REPORT_HEADER)
+    if raw is None:
+        return None
+    try:
+        return RenderReport.model_validate_json(raw)
+    except ValidationError:
+        logger.warning("unreadable %s header, ignored", REPORT_HEADER)
+        return None
