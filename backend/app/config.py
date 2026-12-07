@@ -60,6 +60,14 @@ class Settings(BaseSettings):
     # Replies to the Owner (ADR 0023). INBOUND_HANDLER = chat (Gemini) | echo (no LLM)
     inbound_handler: Literal["chat", "echo"] = "chat"
     gemini_chat_model: str = "gemini-3.8-flash"
+    # The Art Director and the Design Critic (ADR 0035). Unset, they use GEMINI_CHAT_MODEL; a
+    # "claude-*" model needs ANTHROPIC_API_KEY. The critic reviews only RENDERER=takumi slides
+    art_director_model: str | None = None
+    design_critic: bool = True
+    design_critic_model: str | None = None
+    anthropic_api_key: str | None = None
+    # Debug only: copies the Owner's text and the model's answers into agent_runs.input/output
+    agent_runs_content: bool = False
     assistant_name: str = "Neitor"
     # Post images are served from here until Supabase Storage (T17); in local dev, the tunnel URL
     public_backend_url: str | None = None
@@ -67,6 +75,11 @@ class Settings(BaseSettings):
     # Videos are billed per second (ADR 0033), so they have their own cap, apart from designs
     max_videos_per_day: int = 2
     max_photo_mb: int = 10
+    # Voice notes Kapso sent without a transcript (ADR 0021). TRANSCRIBE_FALLBACK = gemini | none |
+    # mock; none answers them as unclear. Gemini only on a billed key: unpaid use trains on inputs
+    transcribe_fallback: Literal["gemini", "none", "mock"] = "none"
+    transcribe_model: str = "gemini-3.8-flash"
+    max_audio_mb: int = 3
     # A Niche Report saved by `python -m app.agents.niche_cli` (ADR 0025): its insights are the
     # trend notes of every sender, only when there is no database. With DATABASE_URL, the weekly
     # generate_niche_report job saves them in niche_reports, per niche, and this is ignored
@@ -89,10 +102,14 @@ class Settings(BaseSettings):
     # #185). Unset, nobody publishes with ENV=prod and everyone does elsewhere
     zernio_owner_phone: str | None = None
 
-    # Reading the Owner's Instagram through our own Meta app (ADR 0028). INSTAGRAM = meta | mock
-    instagram: Literal["meta", "mock"] = "mock"
+    # Reading the Owner's Instagram through our own Meta app (ADR 0028). INSTAGRAM = meta | mock |
+    # off; `off` turns the connect and the import off, for a deploy without a Meta app yet
+    instagram: Literal["meta", "mock", "off"] = "mock"
     instagram_app_id: str | None = None
     instagram_app_secret: str | None = None
+    # Comma-separated Owner numbers allowed to connect with INSTAGRAM=meta: our Meta app reads
+    # only Instagram testers until App Review (#199). `*` allows everyone; mock allows everyone
+    instagram_connect_senders: str = ""
     instagram_graph_version: str = "v24.0"
     instagram_import_max_posts: int = 100
     instagram_import_max_images: int = 24
@@ -119,6 +136,7 @@ def adapters_in_use(settings: Settings) -> dict[str, str]:
         "PUBLISHER": settings.publisher,
         "INSTAGRAM": settings.instagram,
         "VIDEO_GEN": settings.video_gen if settings.video_gen_enabled else "off",
+        "TRANSCRIBE_FALLBACK": settings.transcribe_fallback,
         "INBOUND_HANDLER": settings.inbound_handler,
         "WHATSAPP_CHANNEL": settings.whatsapp_channel,
     }
@@ -143,10 +161,11 @@ def production_problems(settings: Settings) -> dict[str, str]:
         "ZERNIO_API_KEY": settings.zernio_api_key,
         # Every Post goes to the one demo account (ADR 0024)
         "ZERNIO_ACCOUNT_ID": settings.zernio_account_id,
-        "INSTAGRAM_APP_ID": settings.instagram_app_id,
-        "INSTAGRAM_APP_SECRET": settings.instagram_app_secret,
         "WHATSAPP_BOT_NUMBER": settings.whatsapp_bot_number,
     }
+    if settings.instagram == "meta":
+        required["INSTAGRAM_APP_ID"] = settings.instagram_app_id
+        required["INSTAGRAM_APP_SECRET"] = settings.instagram_app_secret
     if settings.video_gen_enabled:
         required["GEMINI_VIDEO_API_KEY"] = settings.gemini_video_api_key
     problems |= {name: "not set" for name, value in required.items() if not (value or "").strip()}

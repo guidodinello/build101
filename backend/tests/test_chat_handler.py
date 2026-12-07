@@ -16,6 +16,7 @@ from app.config import Settings
 from app.conversation.chat import ChatHandler
 from app.conversation.events import (
     ActionFailed,
+    AudioTooLong,
     AudioUnclear,
     BrandConfirmed,
     BrandFixAsked,
@@ -48,14 +49,16 @@ from app.conversation.history import InMemoryHistory
 from app.conversation.outbound import FixedReplies
 from app.conversation.photos import Photo, local_now
 from app.conversation.turns import MAX_STEPS
+from app.conversation.voice_notes import VoiceNotes
 from app.copy import messages_es
 from app.llm.client import Step, user_step
-from app.media.public import PublicImages
+from app.media.public import PublicImages, PublicVideos
 from app.posts.drafts import CarouselDraft, PostCopy, SlideDraft
 from app.posts.store import Post, PostImage
 from app.publishing.mock import MOCK_ACCOUNT_ID, MockPublisher
 from app.rendering.mock import MockRenderer
 from app.storage import StorageError
+from app.transcription.mock import MockTranscriber
 from tests.conftest import FIXTURES, make_image
 from tests.fakes import (
     PERMALINK,
@@ -143,6 +146,7 @@ def build(
             renderer=MockRenderer(),
             publisher=MockPublisher(delay_s=0),
             images=PublicImages(),
+            videos=PublicVideos(),
             background=background,
             public_backend_url="https://backend.test",
             account_id=MOCK_ACCOUNT_ID,
@@ -178,6 +182,59 @@ async def test_text_gets_the_model_reply_with_typing() -> None:
     assert channel.read == [("wamid.FAKE0000000000000000000001", True)]
     assert last_user_text(model.calls[0]) == "hola bot"
     assert model.tools_seen[0] and model.tools_seen[0][0]["name"] == "create_post"
+
+
+async def test_reaction_is_read_without_typing_or_a_model_turn() -> None:
+    model, channel = ScriptedModel(), FakeChannel()
+    reaction = message(
+        "text",
+        kind="reaction",
+        reaction_emoji="❤️",
+        reaction_message_id="wamid.TARGET",
+    )
+
+    await build(model)[0].handler.handle(reaction, channel)
+
+    assert channel.read == [(reaction.message_id, False)]
+    assert channel.sent == []
+    assert model.calls == []
+
+
+async def test_reaction_does_not_cancel_a_waiting_photo_batch() -> None:
+    model, channel = ScriptedModel(), FakeChannel()
+    chat, background = build(model)
+    await chat.handler.handle(message("image"), channel)
+    reaction = message("text", kind="reaction")
+
+    await chat.handler.handle(reaction, channel)
+    await background.join()
+
+    assert channel.read == [(reaction.message_id, False), (reaction.message_id, True)]
+    assert len(model.calls) == 1
+    assert channel.sent == [(SENDER, REPLY_TEXT)]
+
+
+async def test_yes_reaction_to_the_exact_publish_question_starts_publish() -> None:
+    model, channel = ScriptedModel(), FakeChannel()
+    chat, background = build(model)
+    post = Post("p1", SENDER, [PostImage("/media/p1.jpg", b"jpeg")], "Mesa de roble")
+    chat.lifecycle.add(post)
+    chat.lifecycle.note_reply(SENDER, "¡Listo! ¿Lo subo?", post.id)
+    chat.lifecycle.note_sent(SENDER, "wamid.OUT")
+    reaction = message(
+        "text",
+        kind="reaction",
+        reaction_emoji="👍",
+        reaction_message_id="wamid.OUT",
+    )
+
+    await chat.handler.handle(reaction, channel)
+
+    assert post.status == "publishing"
+    assert channel.read == [(reaction.message_id, False)]
+    assert channel.sent == []
+    assert model.calls == []
+    await background.join()
 
 
 async def test_second_turn_resends_history_with_thought_steps() -> None:
@@ -237,6 +294,16 @@ async def test_a_slow_reply_about_new_photos_says_it_is_looking_at_them() -> Non
     assert channel.sent[0] == (SENDER, messages_es.LOOKING_AT_PHOTOS)
 
 
+async def test_a_slow_event_about_photos_with_no_owner_message_marks_nothing_read() -> None:
+    model, channel = ScriptedModel(delay_s=0.25), FakeChannel()
+    chat, _ = build(model, keep_alive_s=0.1)
+
+    await chat.notify(SENDER, PhotosReceived(("f1",)), channel)
+
+    assert channel.sent[0] == (SENDER, messages_es.STILL_WORKING)
+    assert channel.read == []
+
+
 async def test_voice_note_is_answered_from_its_transcript() -> None:
     model, channel = ScriptedModel(), FakeChannel()
 
@@ -249,13 +316,37 @@ async def test_voice_note_is_answered_from_its_transcript() -> None:
 async def test_voice_note_without_transcript_is_an_event_the_model_answers() -> None:
     model, channel = ScriptedModel(replies=[text_reply(EVENT_REPLY)]), FakeChannel()
     incoming = message("audio")
-    incoming.audio.provider_transcript = None
+    incoming.audio.transcript = None
 
     await build(model)[0].handler.handle(incoming, channel)
 
     assert channel.sent == [(SENDER, EVENT_REPLY)]
     assert len(model.calls) == 1
     assert step_text(model.calls[0][-1]) == AudioUnclear().note()
+
+
+async def test_a_voice_note_we_transcribe_reaches_the_model_like_kapsos() -> None:
+    model, channel = ScriptedModel(), FakeChannel()
+    incoming = message("audio")
+    incoming.audio.transcript = None
+    voice_notes = VoiceNotes(build(model)[0].handler, MockTranscriber("Armame un post"), 3)
+
+    await voice_notes.handle(incoming, channel)
+
+    assert channel.sent == [(SENDER, REPLY_TEXT)]
+    assert last_user_text(model.calls[0]) == "[audio] Armame un post"
+
+
+async def test_a_voice_note_too_long_to_transcribe_is_an_event_the_model_answers() -> None:
+    model, channel = ScriptedModel(replies=[text_reply(EVENT_REPLY)]), FakeChannel()
+    incoming = message("audio")
+    incoming.audio.transcript = None
+    incoming.audio.too_long = True
+
+    await build(model)[0].handler.handle(incoming, channel)
+
+    assert channel.sent == [(SENDER, EVENT_REPLY)]
+    assert step_text(model.calls[0][-1]) == AudioTooLong().note()
 
 
 async def test_a_button_is_a_stale_button_event() -> None:
@@ -583,12 +674,14 @@ def test_chat_handler_needs_a_gemini_key_and_a_public_url() -> None:
             Settings(inbound_handler="chat", gemini_api_key=None),
             PublicImages(),
             MockPublisher(),
+            PublicVideos(),
         )
     with pytest.raises(ValueError, match="PUBLIC_BACKEND_URL"):
         build_conversation(
             Settings(inbound_handler="chat", gemini_api_key="key", public_backend_url=None),
             PublicImages(),
             MockPublisher(),
+            PublicVideos(),
         )
 
 
@@ -602,12 +695,34 @@ def test_factory_builds_each_handler() -> None:
         ),
         PublicImages(),
         MockPublisher(),
+        PublicVideos(),
     )
-    echo = build_conversation(Settings(inbound_handler="echo"), PublicImages(), MockPublisher())
+    echo = build_conversation(
+        Settings(inbound_handler="echo"),
+        PublicImages(),
+        MockPublisher(),
+        PublicVideos(),
+    )
 
     assert isinstance(chat.handler, ChatHandler)
     assert isinstance(echo.handler, EchoHandler)
     assert isinstance(echo.notify, FixedReplies)
+
+
+def test_factory_puts_the_fallback_transcriber_in_front_of_the_chat() -> None:
+    conversation = build_conversation(
+        Settings(
+            inbound_handler="chat",
+            gemini_api_key="key",
+            public_backend_url="https://backend.test",
+            transcribe_fallback="mock",
+        ),
+        PublicImages(),
+        MockPublisher(),
+        PublicVideos(),
+    )
+
+    assert isinstance(conversation.handler, VoiceNotes)
 
 
 POST_ID = "abcdef12"
@@ -789,6 +904,7 @@ EVENTS: list[Event] = [
     PublishUnconfirmed(POST_ID),
     PhotosReceived(("f1",)),
     AudioUnclear(),
+    AudioTooLong(),
     UnsupportedMedia(),
     PhotoUnreadable(),
     PhotoTooBig(MAX_PHOTO_MB),
@@ -948,6 +1064,7 @@ FALLBACKS = [
     (PhotosReceived(("f1",)), messages_es.PHOTO_KEPT),
     (PhotosReceived(("f1", "f2")), messages_es.PHOTOS_KEPT),
     (AudioUnclear(), messages_es.AUDIO_UNCLEAR),
+    (AudioTooLong(), messages_es.AUDIO_TOO_LONG),
     (UnsupportedMedia(), messages_es.UNSUPPORTED_MEDIA),
     (PhotoUnreadable(), messages_es.PHOTO_UNREADABLE),
     (PhotoTooBig(MAX_PHOTO_MB), messages_es.photo_too_big(MAX_PHOTO_MB)),
