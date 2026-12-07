@@ -61,6 +61,7 @@ PUBLISH_QUESTION = re.compile(
 KEYCAP = re.compile(r"[0-9#*]\ufe0f?\u20e3")  # "1️⃣": a digit that is an emoji
 # Everything after the last word: spaces, "?", "!", emoji, WhatsApp's _*~ formatting.
 TRAILING_NOISE = re.compile(r"[\W_]+$")
+WORD = re.compile(r"[^\W_]")
 # A sentence ends at ".", "!", "?" or "…" before a space, at a line break, or at "?¿" / "!¡":
 # not at the dot of "$1.500" or "x.com".
 SENTENCE_END = re.compile(r"[.!?…]+\s|\n|(?<=[?!])(?=[¿¡])")
@@ -135,8 +136,13 @@ def publish_offer(text: str) -> Intent:
         return "none"
     # The sentence before it must not be a question either, however it ends: "¿Te gusta… ¿Lo
     # subo?" and "¿Te gusta! ¿Lo subo?" ask two things. Spanish opens a question with "¿", so
-    # either mark in it fails closed.
-    previous = head[ends[-2] if len(ends) > 1 else 0 : start]
+    # either mark in it fails closed. Breaks with no words between them (a blank line, an emoji,
+    # "...") are skipped, so they can't hide that question.
+    previous = ""
+    for begin in reversed([0, *ends[:-1]]):
+        previous = head[begin:start]
+        if WORD.search(previous):
+            break
     if "?" in previous or "¿" in previous:
         return "none"
     return "approve_later" if wants_later(last_sentence) else "approve"
