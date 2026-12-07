@@ -111,7 +111,8 @@ class PostDrafter:
             PostCopy,
             "medium",
         )
-        return checked_copy(copy, figure_sources(brief, brand, notes, prices, previous), brand)
+        known = figure_sources(brief, brand, notes, prices, previous, products)
+        return checked_copy(copy, known, brand)
 
     async def recaption(
         self,
@@ -135,7 +136,7 @@ class PostDrafter:
             PostCopy,
             "medium",
         )
-        known = figure_sources(previous.brief, brand, notes, prices, previous)
+        known = figure_sources(previous.brief, brand, notes, prices, previous, products)
         return checked_copy(copy, known, brand)
 
     async def design(
@@ -168,7 +169,7 @@ class PostDrafter:
             CarouselDraft,
             "medium",
         )
-        known = figure_sources(brief, brand, notes, prices, previous)
+        known = figure_sources(brief, brand, notes, prices, previous, products)
         slides = [
             checked_slide(slide, known, brand) for slide in fit_slides(draft.slides, slide_count)
         ]
@@ -244,10 +245,14 @@ def figure_sources(
     notes: list[str] | None,
     prices: list[str] | None,
     previous: PreviousPost | None,
+    products: list[CatalogItem] | None = None,
 ) -> set[Figure]:
     """The numbers a Post may state: the brief, the Brand Brain, the Owner notes, the Catalog
-    prices, and on a remake the earlier brief and the Owner's change."""
+    prices, the Catalog Products in the Post's photos (as the Owner typed them), and on a remake
+    the earlier brief and the Owner's change."""
     sources = [brief, *(notes or []), *(prices or [])]
+    for item in products or []:
+        sources += [item.name, item.description, item.price or ""]
     if brand is not None:
         # Not its numbers that are no fact a Post could state, nor the summary, which repeats
         # the onboarding promo: the Orchestrator decides when that goes in a brief.

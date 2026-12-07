@@ -28,5 +28,5 @@ Choosing the family
 Words on slides
 
 - Rioplatense Spanish, sentence case, no final period on headlines, no emojis on slides (emojis go in the caption, if the brand uses them).
-- No prices, discounts or dates on a slide unless the brief states them.
+- No prices, discounts or dates on a slide unless the brief states them; a price stated that way is the product's `price` from the `<products>`, exactly.
 </design_rules>

@@ -128,7 +128,10 @@ class DbKnowledge:
                     )
                     .order_by(Product.position, Product.id)
                 )
-                return [CatalogItem(row.name, row.price, row.description) for row in rows]
+                return [
+                    CatalogItem(row.name, row.price, row.description[:PRODUCT_DESCRIPTION_CHARS])
+                    for row in rows
+                ]
         except SQLAlchemyError:
             logger.warning("reading the post's products failed for %s", mask(sender), exc_info=True)
             return []

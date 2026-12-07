@@ -270,3 +270,47 @@ def test_slots_are_cut_by_the_length_the_renderer_counts_without_splitting_an_em
     assert (
         js_length(clip_slots(slide_draft(headline="🚚" * 70)).headline) <= SLOT_LIMITS["headline"]
     )
+
+
+async def test_a_figure_from_the_posts_products_survives_the_figure_check() -> None:
+    caption = "Mesa Ñandubay a $U 12.000. Enchapada en roble con 30% de lustre."
+    product = CatalogItem("Mesa Ñandubay", "$U 12.000", "Enchapada en roble con 30% de lustre")
+
+    def drafter() -> tuple[PostDrafter, ScriptedModel]:
+        model = ScriptedModel(drafts={PostCopy: PostCopy(caption=caption, hashtags=[])})
+        return PostDrafter(model), model
+
+    with_products, _ = drafter()
+    without_products, _ = drafter()
+
+    kept = await with_products.copy("Mesa", [], products=[product])
+    dropped = await without_products.copy("Mesa", [])
+
+    assert kept.caption == caption
+    assert "12.000" not in dropped.caption
+    assert "30%" not in dropped.caption
+
+
+async def test_a_slide_may_state_the_price_of_a_product_in_its_photos() -> None:
+    model = ScriptedModel(
+        drafts={
+            CarouselDraft: CarouselDraft(
+                caption="Mesa",
+                hashtags=[],
+                family="editorial",
+                style_prompt="s",
+                style_notes="n",
+                slides=[slide_draft(headline="Mesa a $U 12.000")],
+            )
+        }
+    )
+
+    copy, _ = await PostDrafter(model).design("Mesa", [], ["f1"], 1, products=[TABLE])
+
+    assert copy.slides[0].headline == "Mesa a $U 12.000"
+
+
+def test_the_design_rules_allow_a_products_price_only_as_typed() -> None:
+    assert "a price stated that way is the product's `price` from the `<products>`" in (
+        SYSTEM_PROMPT
+    )

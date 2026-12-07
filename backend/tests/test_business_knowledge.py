@@ -244,7 +244,7 @@ async def test_a_posts_products_are_those_linked_to_its_photos_each_once(
 
     assert products == [
         CatalogItem("Silla", None, ""),
-        CatalogItem("Mesa", "$U 12.000", "Enchapada en roble. " + "x" * 300),
+        CatalogItem("Mesa", "$U 12.000", ("Enchapada en roble. " + "x" * 300)[:200]),
     ]
 
 
