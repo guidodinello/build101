@@ -10,6 +10,7 @@ from app.channels.kapso_webhook import parse_message
 from app.config import Settings
 from app.conversation.voice_notes import VoiceNotes
 from app.db.models import Business, Product
+from app.llm.ledger import MeteredStructured
 from app.prompts import tagged
 from app.transcription.base import TranscriptionError, Vocabulary
 from app.transcription.factory import build_transcriber
@@ -200,5 +201,6 @@ def test_the_factory_builds_each_fallback() -> None:
     assert isinstance(build_transcriber(Settings(transcribe_fallback="mock")), MockTranscriber)
     gemini = build_transcriber(Settings(transcribe_fallback="gemini", gemini_api_key="key"))
     assert isinstance(gemini, GeminiTranscriber)
+    assert isinstance(gemini._model, MeteredStructured)
     with pytest.raises(ValueError, match="GEMINI_API_KEY"):
         build_transcriber(Settings(transcribe_fallback="gemini", gemini_api_key=None))
