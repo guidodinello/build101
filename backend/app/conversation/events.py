@@ -12,6 +12,8 @@ from typing import Literal
 from app.channels.base import ChannelPort
 from app.copy import messages_es
 
+VideoFailureReason = Literal["blocked", "rejected", "unavailable", "timeout", "no_video", "failed"]
+
 
 @dataclass(frozen=True, slots=True)
 class PostSent:
@@ -35,19 +37,38 @@ class PostSent:
         return "\n".join(lines)
 
 
+PostFailure = Literal["deadline", "image_service", "renderer", "failed"]
+
+
 @dataclass(frozen=True, slots=True)
 class PostFailed:
     post_id: str
     style: Literal["photos", "design"]
     photo_ids: tuple[str, ...]
     brief: str
+    reason: PostFailure = "failed"
+    images_sent: int = 0  # images that reached the Owner before the send failed
+    replaces: str | None = None  # the post this was the new version of, now back as it was
 
     def note(self) -> str:
-        return (
-            f"[post {self.post_id} failed] A {self.style} post from photos "
-            f'{" ".join(self.photo_ids)} (brief "{self.brief}") could not be made. '
-            "Nothing reached the Owner."
+        made = "took too long and was stopped" if self.reason == "deadline" else "could not be made"
+        reached = (
+            f"{self.images_sent} of its images already reached the Owner, the rest did not."
+            if self.images_sent
+            else "Nothing reached the Owner."
         )
+        note = (
+            f"[post {self.post_id} failed] A {self.style} post from photos "
+            f'{" ".join(self.photo_ids)} (brief "{self.brief}") {made}. {reached}'
+        )
+        if self.replaces:
+            note += (
+                f" It was the change the Owner asked for: the change didn't work, and post "
+                f"{self.replaces} is back as it was, ready to approve or change."
+            )
+        elif self.reason == "deadline":
+            note += " Tell them plainly it took too long and offer to try again."
+        return note
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +89,7 @@ class VideoSent:
 @dataclass(frozen=True, slots=True)
 class VideoFailed:
     post_id: str
-    reason: str  # blocked, rejected, unavailable, timeout, no_video or failed
+    reason: VideoFailureReason
     photo_ids: tuple[str, ...]
 
     def note(self) -> str:
@@ -111,6 +132,29 @@ class PublishFailed:
 
 
 @dataclass(frozen=True, slots=True)
+class PublishUnconfirmed:
+    post_id: str
+
+    def note(self) -> str:
+        return (
+            f"[post {self.post_id} publish unconfirmed] Instagram never confirmed whether it "
+            "went live, after checking for about 2 hours. Tell the Owner once to check their "
+            "Instagram account. It will not be published again."
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PublishNotConnected:
+    post_id: str
+
+    def note(self) -> str:
+        return (
+            f"[post {self.post_id} not published] The Owner tapped a button to publish it, but "
+            "publishing to their Instagram isn't connected yet. Nothing was published."
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class PhotosReceived:
     """Photos arrived with no text of their own."""
 
@@ -125,6 +169,12 @@ class PhotosReceived:
 class AudioUnclear:
     def note(self) -> str:
         return "[voice note unclear] It could not be transcribed."
+
+
+@dataclass(frozen=True, slots=True)
+class AudioTooLong:
+    def note(self) -> str:
+        return "[voice note too long] It is over the size limit, so it was not transcribed."
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +297,18 @@ class PublishStarted:
 
 
 @dataclass(frozen=True, slots=True)
+class RevisionInProgress:
+    post_id: str
+
+    def note(self) -> str:
+        return (
+            f"[post {self.post_id} revision in progress] The Owner tapped a button to approve or "
+            "publish it, but its new version, with the change they asked for, is still being "
+            "made. Nothing was approved or published; the new version arrives in a few minutes."
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class BrandSummaryReady:
     """The Brand Brain's summary, as the Brand Strategist wrote it, for the Owner to confirm."""
 
@@ -295,8 +357,11 @@ Event = (
     | Published
     | PublishPending
     | PublishFailed
+    | PublishUnconfirmed
+    | PublishNotConnected
     | PhotosReceived
     | AudioUnclear
+    | AudioTooLong
     | UnsupportedMedia
     | PhotoUnreadable
     | PhotoTooBig
@@ -311,6 +376,7 @@ Event = (
     | PostStarted
     | PostNotStarted
     | PublishStarted
+    | RevisionInProgress
     | BrandSummaryReady
     | JobFailed
     | BrandGenerating
@@ -349,6 +415,10 @@ def fallback(event: Event) -> str | None:
     match event:
         case PostSent():
             return messages_es.post_actions()
+        case PostFailed(replaces=str()):
+            return messages_es.REVISION_FAILED
+        case PostFailed(reason="deadline"):
+            return messages_es.POST_TIMED_OUT
         case PostFailed():
             return messages_es.JOB_FAILED
         case VideoSent():
@@ -363,10 +433,16 @@ def fallback(event: Event) -> str | None:
             return messages_es.PUBLISH_PENDING
         case PublishFailed():
             return messages_es.PUBLISH_FAILED
+        case PublishUnconfirmed():
+            return messages_es.PUBLISH_UNCONFIRMED
+        case PublishNotConnected():
+            return messages_es.NEED_IG
         case PhotosReceived(photo_ids=ids):
             return messages_es.PHOTOS_KEPT if len(ids) > 1 else messages_es.PHOTO_KEPT
         case AudioUnclear():
             return messages_es.AUDIO_UNCLEAR
+        case AudioTooLong():
+            return messages_es.AUDIO_TOO_LONG
         case UnsupportedMedia():
             return messages_es.UNSUPPORTED_MEDIA
         case PhotoUnreadable():
@@ -395,6 +471,8 @@ def fallback(event: Event) -> str | None:
             return POST_NOT_STARTED.get(reason, messages_es.REPLY_FAILED)
         case PublishStarted():
             return messages_es.PUBLISHING
+        case RevisionInProgress():
+            return messages_es.REVISION_IN_PROGRESS
         case ActionFailed():
             return messages_es.REPLY_FAILED
         case BrandSummaryReady(business_name=name, summary=summary):

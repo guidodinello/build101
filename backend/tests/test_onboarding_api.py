@@ -3,26 +3,29 @@ import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app import ratelimit
 from app.api import onboarding
+from app.background import BackgroundWork, get_background_work
 from app.channels.router import get_channel, get_owner_notify
 from app.config import Settings, get_settings
 from app.conversation.history import InMemoryHistory
 from app.conversation.outbound import FixedReplies
 from app.copy import messages_es
-from app.db.models import BrandAsset, Business, Job, MagicLink
+from app.db.models import BrandAsset, Business, Job, MagicLink, PilotSender
 from app.db.session import get_session
 from app.jobs.uploads import sweep_orphaned_uploads
 from app.main import app
 from app.onboarding import uploads
 from app.onboarding.links import hash_token
-from app.storage import StorageError, get_storage
+from app.pilot import PilotList, get_pilot_list
+from app.storage import SignedUpload, StorageError, get_storage
 from tests.conftest import make_image, requires_db
 from tests.fakes import CountingStorage, FakeChannel, FakeStorage
 
@@ -61,8 +64,16 @@ def channel() -> FakeChannel:
 
 
 @pytest.fixture
+def background() -> BackgroundWork:
+    return BackgroundWork()
+
+
+@pytest.fixture
 async def client(
-    sessions: async_sessionmaker[AsyncSession], storage: FakeStorage, channel: FakeChannel
+    sessions: async_sessionmaker[AsyncSession],
+    storage: FakeStorage,
+    channel: FakeChannel,
+    background: BackgroundWork,
 ) -> AsyncIterator[httpx.AsyncClient]:
     async def session() -> AsyncIterator[AsyncSession]:
         async with sessions() as db:
@@ -79,9 +90,11 @@ async def client(
     app.dependency_overrides[get_storage] = lambda: storage
     app.dependency_overrides[get_channel] = lambda: channel
     app.dependency_overrides[get_owner_notify] = lambda: FixedReplies(InMemoryHistory())
+    app.dependency_overrides[get_background_work] = lambda: background
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
         yield http
+    await background.join()
     app.dependency_overrides.clear()
 
 
@@ -95,14 +108,15 @@ async def new_link(client: httpx.AsyncClient, **body: Any) -> str:
     return response.json()["token"]
 
 
-async def upload(
+async def uploaded_to_storage(
     client: httpx.AsyncClient,
     storage: FakeStorage,
     token: str,
     kind: str = "photo",
     data: bytes | None = None,
     content_type: str = "image/jpeg",
-) -> dict[str, Any]:
+) -> str:
+    """The asset id of a file the browser put in Storage, before the wizard completes it."""
     data = data if data is not None else make_image((1200, 900))
     ticket = await client.post(
         f"/api/o/{token}/uploads",
@@ -114,9 +128,20 @@ async def upload(
         },
     )
     assert ticket.status_code == 200, ticket.text
-    asset_id = ticket.json()["asset_id"]
     path = ticket.json()["upload_url"].split("/upload/assets/")[1].split("?")[0]
     storage.put("assets", path, data)
+    return ticket.json()["asset_id"]
+
+
+async def upload(
+    client: httpx.AsyncClient,
+    storage: FakeStorage,
+    token: str,
+    kind: str = "photo",
+    data: bytes | None = None,
+    content_type: str = "image/jpeg",
+) -> dict[str, Any]:
+    asset_id = await uploaded_to_storage(client, storage, token, kind, data, content_type)
     completed = await client.post(f"/api/o/{token}/assets/{asset_id}/complete")
     assert completed.status_code == 200, completed.text
     return completed.json()
@@ -198,9 +223,23 @@ async def test_new_link_starts_with_an_empty_state(client: httpx.AsyncClient) ->
     assert state["assets"] == []
     assert state["brand"] == {"three_words": [], "colors": []}
     assert state["preferences"] is None
-    assert state["instagram"] == {"status": "not_connected", "handle": None}
+    assert state["instagram"] == {"status": "not_connected", "handle": None, "available": True}
     assert state["completed"] is False
     assert state["whatsapp_url"] == "https://wa.me/59800000000"
+
+
+async def test_the_state_says_instagram_is_unavailable_when_it_is_off(
+    client: httpx.AsyncClient,
+) -> None:
+    token = await new_link(client)
+    settings = app.dependency_overrides[get_settings]()
+    app.dependency_overrides[get_settings] = lambda: settings.model_copy(
+        update={"instagram": "off"}
+    )
+
+    state = (await client.get(f"/api/o/{token}")).json()
+
+    assert state["instagram"]["available"] is False
 
 
 async def test_unknown_link_is_404_with_the_error_shape(client: httpx.AsyncClient) -> None:
@@ -384,6 +423,37 @@ async def test_preferences_round_trip(client: httpx.AsyncClient) -> None:
     response = await client.get(f"/api/o/{token}")
 
     assert response.json()["preferences"] == PREFERENCES
+
+
+async def test_the_promo_keeps_the_date_it_was_first_given(
+    client: httpx.AsyncClient, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    token = await new_link(client)
+    today = datetime.now(ZoneInfo("America/Montevideo")).date().isoformat()
+
+    async def saved_since(preferences: dict[str, Any]) -> str | None:
+        await client.put(f"/api/o/{token}/preferences", json=preferences)
+        async with sessions() as db:
+            business = await db.scalar(select(Business))
+            assert business
+            return business.onboarding_data["preferences"]["current_offer_since"]
+
+    assert await saved_since(PREFERENCES) == today
+    async with sessions() as db:
+        business = await db.scalar(select(Business))
+        assert business
+        saved = business.onboarding_data["preferences"]
+        business.onboarding_data = {
+            **business.onboarding_data,
+            "preferences": saved | {"current_offer_since": "2026-10-01"},
+        }
+        await db.commit()
+
+    assert await saved_since(PREFERENCES) == "2026-10-01"
+    assert await saved_since(PREFERENCES | {"current_offer": "20% en mesas"}) == today
+    assert await saved_since(PREFERENCES | {"current_offer": None}) is None
+    response = await client.get(f"/api/o/{token}")
+    assert "current_offer_since" not in response.json()["preferences"]
 
 
 @pytest.mark.parametrize(
@@ -662,6 +732,7 @@ async def test_complete_starts_the_brand_and_tells_the_owner_once(
     client: httpx.AsyncClient,
     storage: FakeStorage,
     channel: FakeChannel,
+    background: BackgroundWork,
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     token = await new_link(client)
@@ -676,6 +747,7 @@ async def test_complete_starts_the_brand_and_tells_the_owner_once(
     again = await client.post(f"/api/o/{token}/complete")
     late_edit = await client.put(f"/api/o/{token}/business", json=BUSINESS)
     state = (await client.get(f"/api/o/{token}")).json()
+    await background.join()
 
     assert (first.status_code, first.json()) == (202, {"status": "generating_brand"})
     assert again.status_code == 202
@@ -688,6 +760,106 @@ async def test_complete_starts_the_brand_and_tells_the_owner_once(
         kinds = (await db.scalars(select(Job.kind).order_by(Job.created_at))).all()
     assert business and business.onboarding_state == "generating_brand"
     assert kinds.count("generate_brand") == 1
+
+
+WIZARD_WRITES = [
+    ("PUT", "/business", BUSINESS),
+    ("PUT", "/products", {"products": [{"name": "Silla", "description": ""}]}),
+    ("PUT", "/brand", {"three_words": ["cálido"], "colors": ["#112233"]}),
+    ("PUT", "/preferences", PREFERENCES),
+    (
+        "POST",
+        "/uploads",
+        {"kind": "photo", "filename": "a.jpg", "content_type": "image/jpeg", "size_bytes": 1},
+    ),
+    ("POST", "/assets/{asset_id}/complete", None),
+    ("DELETE", "/assets/{asset_id}", None),
+    ("POST", "/instagram/connect", {}),
+]
+
+
+def off_the_pilot_list() -> PilotList:
+    return PilotList(frozenset({"59800000009"}), None, open_when_empty=False)
+
+
+@pytest.mark.parametrize(("method", "path", "body"), WIZARD_WRITES)
+async def test_a_number_not_on_the_pilot_list_saves_uploads_and_imports_nothing(
+    client: httpx.AsyncClient,
+    storage: FakeStorage,
+    sessions: async_sessionmaker[AsyncSession],
+    method: str,
+    path: str,
+    body: dict[str, Any] | None,
+) -> None:
+    token = await new_link(client)
+    asset_id = await uploaded_to_storage(client, storage, token)
+    app.dependency_overrides[get_pilot_list] = off_the_pilot_list
+
+    response = await client.request(
+        method, f"/api/o/{token}{path.format(asset_id=asset_id)}", json=body
+    )
+
+    assert response.status_code == 403
+    assert error_code(response) == "not_in_pilot"
+    assert response.json()["error"]["message"] == onboarding.NOT_IN_PILOT
+    async with sessions() as db:
+        business = await db.scalar(select(Business))
+        assets = (await db.scalars(select(BrandAsset))).all()
+        jobs = (await db.scalars(select(Job))).all()
+    assert business and (business.name, business.onboarding_data) == (None, {})
+    assert [(asset.status, asset.archived_at) for asset in assets] == [("uploading", None)]
+    assert jobs == []
+
+
+async def ready_to_complete(client: httpx.AsyncClient, storage: FakeStorage) -> str:
+    token = await new_link(client)
+    await client.put(f"/api/o/{token}/business", json=BUSINESS)
+    await client.put(
+        f"/api/o/{token}/products", json={"products": [{"name": "Mesa", "description": ""}]}
+    )
+    for _ in range(3):
+        await upload(client, storage, token)
+    return token
+
+
+async def test_a_number_not_on_the_pilot_list_cannot_complete_the_form(
+    client: httpx.AsyncClient,
+    storage: FakeStorage,
+    channel: FakeChannel,
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    token = await ready_to_complete(client, storage)
+    app.dependency_overrides[get_pilot_list] = off_the_pilot_list
+
+    response = await client.post(f"/api/o/{token}/complete")
+    state = (await client.get(f"/api/o/{token}")).json()
+
+    assert response.status_code == 403
+    assert error_code(response) == "not_in_pilot"
+    assert response.json()["error"]["message"] == onboarding.NOT_IN_PILOT
+    assert state["completed"] is False
+    assert channel.sent == []
+    async with sessions() as db:
+        business = await db.scalar(select(Business))
+        kinds = (await db.scalars(select(Job.kind))).all()
+    assert business and business.onboarding_state == "awaiting_web_form"
+    assert "generate_brand" not in kinds
+
+
+async def test_a_number_in_pilot_senders_completes_the_form(
+    client: httpx.AsyncClient, storage: FakeStorage, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    async with sessions() as db:
+        db.add(PilotSender(phone=PHONE))
+        await db.commit()
+    app.dependency_overrides[get_pilot_list] = lambda: PilotList(
+        frozenset(), sessions, open_when_empty=False
+    )
+    token = await ready_to_complete(client, storage)
+
+    response = await client.post(f"/api/o/{token}/complete")
+
+    assert (response.status_code, response.json()) == (202, {"status": "generating_brand"})
 
 
 async def test_products_link_their_own_photos(
@@ -795,6 +967,7 @@ async def test_a_second_link_cannot_start_the_brand_again(
     client: httpx.AsyncClient,
     storage: FakeStorage,
     channel: FakeChannel,
+    background: BackgroundWork,
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     first = await new_link(client)
@@ -809,6 +982,7 @@ async def test_a_second_link_cannot_start_the_brand_again(
 
     again = await client.post(f"/api/o/{second}/complete")
     late_edit = await client.put(f"/api/o/{second}/business", json=BUSINESS)
+    await background.join()
 
     assert again.status_code == 202
     assert late_edit.status_code == 409
@@ -833,23 +1007,7 @@ async def submitted_business_with_a_sibling_link(
     return first, second, assets[0]["id"]
 
 
-@pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        ("PUT", "/business", BUSINESS),
-        ("PUT", "/products", {"products": [{"name": "Silla", "description": ""}]}),
-        ("PUT", "/brand", {"three_words": ["cálido"], "colors": ["#112233"]}),
-        ("PUT", "/preferences", PREFERENCES),
-        (
-            "POST",
-            "/uploads",
-            {"kind": "photo", "filename": "a.jpg", "content_type": "image/jpeg", "size_bytes": 1},
-        ),
-        ("POST", "/assets/{asset_id}/complete", None),
-        ("DELETE", "/assets/{asset_id}", None),
-        ("POST", "/instagram/connect", {}),
-    ],
-)
+@pytest.mark.parametrize(("method", "path", "body"), WIZARD_WRITES)
 async def test_a_sibling_link_takes_no_edits_once_the_form_is_submitted(
     client: httpx.AsyncClient,
     storage: FakeStorage,
@@ -1291,3 +1449,233 @@ async def test_the_limit_is_keyed_on_the_hash_of_the_token(
     await client.get(f"/api/o/{token}")
 
     assert list(limiter._buckets) == [hash_token(token)]
+
+
+def track_request_sessions(sessions: async_sessionmaker[AsyncSession]) -> list[AsyncSession]:
+    """The sessions the API opens from here on, to check none is mid-transaction during I/O."""
+    opened: list[AsyncSession] = []
+
+    async def session() -> AsyncIterator[AsyncSession]:
+        async with sessions() as db:
+            opened.append(db)
+            yield db
+
+    app.dependency_overrides[get_session] = session
+    return opened
+
+
+async def assert_nothing_held(
+    sessions: async_sessionmaker[AsyncSession], opened: list[AsyncSession], asset_id: str | None
+) -> None:
+    assert opened
+    assert not [db for db in opened if db.in_transaction()]
+    async with sessions() as db:
+        # NOWAIT fails at once if a request still holds the row.
+        await db.scalar(select(Business).with_for_update(nowait=True))
+        if asset_id is not None:
+            await db.scalar(
+                select(BrandAsset)
+                .where(BrandAsset.id == uuid.UUID(asset_id))
+                .with_for_update(nowait=True)
+            )
+        await db.rollback()
+
+
+async def test_completing_a_photo_holds_no_transaction_across_storage_or_the_decode(
+    client: httpx.AsyncClient,
+    storage: FakeStorage,
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#161: the download, the decode and both uploads run with no transaction open and no row
+    locked, so they hold no pooled connection and block no other request."""
+    token = await new_link(client)
+    asset_id = await uploaded_to_storage(client, storage, token)
+    opened = track_request_sessions(sessions)
+    checked: list[str] = []
+    download, upload_object, read = storage.download, storage.upload, onboarding.read_upload
+
+    async def checked_download(
+        bucket: str, path: str, *, max_bytes: int | None = None
+    ) -> bytes | None:
+        await assert_nothing_held(sessions, opened, asset_id)
+        checked.append("download")
+        return await download(bucket, path, max_bytes=max_bytes)
+
+    async def checked_upload(bucket: str, path: str, data: bytes, content_type: str) -> None:
+        await assert_nothing_held(sessions, opened, asset_id)
+        checked.append("upload")
+        await upload_object(bucket, path, data, content_type)
+
+    async def checked_read(data: bytes, content_type: str, kind: str) -> uploads.ProcessedUpload:
+        await assert_nothing_held(sessions, opened, asset_id)
+        checked.append("decode")
+        return await read(data, content_type, kind)
+
+    storage.download = checked_download  # type: ignore[method-assign]
+    storage.upload = checked_upload  # type: ignore[method-assign]
+    monkeypatch.setattr(onboarding, "read_upload", checked_read)
+
+    response = await client.post(f"/api/o/{token}/assets/{asset_id}/complete")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "ready"
+    assert checked[:2] == ["download", "decode"]
+    assert "upload" in checked
+    async with sessions() as db:
+        asset = await db.get(BrandAsset, uuid.UUID(asset_id))
+        assert asset is not None and asset.status == "ready"
+        jobs = (await db.scalars(select(Job).where(Job.kind == "analyze_asset"))).all()
+    assert [job.payload["asset_id"] for job in jobs] == [asset_id]
+
+
+async def test_a_refused_photo_holds_no_transaction_while_its_files_are_removed(
+    client: httpx.AsyncClient, storage: FakeStorage, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    token = await new_link(client)
+    asset_id = await uploaded_to_storage(client, storage, token, data=b"not an image")
+    opened = track_request_sessions(sessions)
+    remove = storage.remove
+    removed: list[bool] = []
+
+    async def checked_remove(bucket: str, paths: list[str]) -> None:
+        await assert_nothing_held(sessions, opened, asset_id)
+        removed.append(True)
+        await remove(bucket, paths)
+
+    storage.remove = checked_remove  # type: ignore[method-assign]
+
+    response = await client.post(f"/api/o/{token}/assets/{asset_id}/complete")
+
+    assert response.status_code == 422
+    assert removed == [True]
+    async with sessions() as db:
+        asset = await db.get(BrandAsset, uuid.UUID(asset_id))
+    assert asset is not None and asset.status == "failed"
+
+
+async def test_requesting_an_upload_holds_no_transaction_while_storage_signs_it(
+    client: httpx.AsyncClient, storage: FakeStorage, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    """#161: the wizard's parallel uploads don't queue on the Business lock behind Supabase."""
+    token = await new_link(client)
+    opened = track_request_sessions(sessions)
+    sign = storage.create_signed_upload_url
+    signed: list[str] = []
+
+    async def checked_sign(bucket: str, path: str) -> SignedUpload:
+        await assert_nothing_held(sessions, opened, None)
+        signed.append(path)
+        return await sign(bucket, path)
+
+    storage.create_signed_upload_url = checked_sign  # type: ignore[method-assign]
+
+    response = await request_upload(client, token, "photo")
+
+    assert response.status_code == 200, response.text
+    assert len(signed) == 1
+    async with sessions() as db:
+        asset = await db.get(BrandAsset, uuid.UUID(response.json()["asset_id"]))
+    assert asset is not None and asset.status == "uploading" and asset.storage_path == signed[0]
+
+
+async def test_parallel_upload_requests_still_respect_the_cap(
+    client: httpx.AsyncClient, storage: FakeStorage, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    token = await new_link(client)
+    for _ in range(onboarding.MAX_PHOTOS - 2):
+        await upload(client, storage, token)
+
+    responses = await asyncio.gather(*(request_upload(client, token, "photo") for _ in range(5)))
+
+    assert sorted(response.status_code for response in responses) == [200, 200, 422, 422, 422]
+    async with sessions() as db:
+        holding = await db.scalar(
+            select(func.count()).where(BrandAsset.archived_at.is_(None), BrandAsset.kind == "photo")
+        )
+    assert holding == onboarding.MAX_PHOTOS
+
+
+async def test_an_upload_request_after_the_submit_signs_nothing(
+    client: httpx.AsyncClient, storage: FakeStorage, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    token = await new_link(client)
+    async with sessions() as db:
+        link = await db.scalar(select(MagicLink))
+        assert link is not None
+        link.completed_at = datetime.now(UTC)
+        await db.commit()
+    signed: list[str] = []
+
+    async def sign(bucket: str, path: str) -> SignedUpload:
+        signed.append(path)
+        raise AssertionError("signed after the submit")
+
+    storage.create_signed_upload_url = sign  # type: ignore[method-assign]
+
+    response = await request_upload(client, token, "photo")
+
+    assert response.status_code == 409
+    assert error_code(response) == "onboarding_completed"
+    assert signed == []
+
+
+async def test_two_concurrent_completes_of_one_photo_process_it_once(
+    client: httpx.AsyncClient, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    counting = CountingStorage()
+    app.dependency_overrides[get_storage] = lambda: counting
+    token = await new_link(client)
+    asset_id = await uploaded_to_storage(client, counting, token)
+    download = counting.download
+
+    async def slow_download(
+        bucket: str, path: str, *, max_bytes: int | None = None
+    ) -> bytes | None:
+        await asyncio.sleep(0.2)  # the second /complete arrives meanwhile
+        return await download(bucket, path, max_bytes=max_bytes)
+
+    counting.download = slow_download  # type: ignore[method-assign]
+
+    first, second = await asyncio.gather(
+        client.post(f"/api/o/{token}/assets/{asset_id}/complete"),
+        client.post(f"/api/o/{token}/assets/{asset_id}/complete"),
+    )
+
+    assert (first.status_code, second.status_code) == (200, 200)
+    assert first.json()["status"] == second.json()["status"] == "ready"
+    assert counting.downloads == 1
+    async with sessions() as db:
+        jobs = (await db.scalars(select(Job).where(Job.kind == "analyze_asset"))).all()
+    assert len(jobs) == 1
+
+
+async def test_a_photo_archived_while_it_is_read_stays_archived_and_leaves_no_files(
+    client: httpx.AsyncClient, storage: FakeStorage, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    token = await new_link(client)
+    asset_id = await uploaded_to_storage(client, storage, token)
+    download = storage.download
+
+    async def download_then_archive(
+        bucket: str, path: str, *, max_bytes: int | None = None
+    ) -> bytes | None:
+        data = await download(bucket, path, max_bytes=max_bytes)
+        deleted = await asyncio.wait_for(
+            client.delete(f"/api/o/{token}/assets/{asset_id}"), timeout=5
+        )
+        assert deleted.status_code == 204
+        return data
+
+    storage.download = download_then_archive  # type: ignore[method-assign]
+
+    response = await client.post(f"/api/o/{token}/assets/{asset_id}/complete")
+
+    assert response.status_code == 404
+    assert error_code(response) == "asset_not_found"
+    assert not [path for path in storage.objects if asset_id in path]
+    async with sessions() as db:
+        asset = await db.get(BrandAsset, uuid.UUID(asset_id))
+        jobs = (await db.scalars(select(Job).where(Job.kind == "analyze_asset"))).all()
+    assert asset is not None and asset.archived_at is not None and asset.status != "ready"
+    assert jobs == []

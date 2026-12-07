@@ -10,6 +10,7 @@ import { ScreenLayout } from "@/components/onboarding/screen-layout";
 import { WhatsAppButton } from "@/components/onboarding/whatsapp-link";
 import { useWizard } from "@/components/onboarding/wizard-context";
 import { ApiError, messageOf, onboardingApi } from "@/lib/api";
+import { withText } from "@/lib/whatsapp";
 import {
   atHandle,
   currentLogo,
@@ -63,6 +64,10 @@ export function DoneScreen() {
     );
   }
 
+  if (submission.status === "failed" && submission.error instanceof ApiError && submission.error.code === "not_in_pilot") {
+    return <ScreenLayout title="¡Gracias por tu interés!" subtitle={submission.error.message} />;
+  }
+
   if (submission.status === "failed") {
     const missingData = submission.error instanceof ApiError && submission.error.status === 422;
     return (
@@ -97,7 +102,7 @@ export function DoneScreen() {
     <ScreenLayout
       title={state.business.name ? `¡Listo, ${state.business.name}!` : "¡Listo!"}
       subtitle="Ya tengo todo. Ahora estudio tu marca y en un minuto te escribo por WhatsApp con lo que entendí."
-      footer={<WhatsAppButton href={state.whatsapp_url} label="Volver a WhatsApp" />}
+      footer={<WhatsAppButton href={withText(state.whatsapp_url, "Listo")} label="Volver a WhatsApp" />}
     >
       <section
         aria-label="Lo que me contaste"
@@ -138,16 +143,19 @@ export function DoneScreen() {
             {photos}
             {imported > 0 && <span className="text-muted-foreground"> ({imported} de Instagram)</span>}
           </SummaryRow>
-          <SummaryRow label="Instagram">
-            {isInstagramConnected(state) && state.instagram.handle ? (
-              <span className="flex items-center gap-1 font-semibold text-primary">
-                <CheckIcon className="size-4" strokeWidth={2.6} aria-hidden />
-                {atHandle(state.instagram.handle)}
-              </span>
-            ) : (
-              <span className="text-muted-foreground">Lo conectás cuando quieras</span>
-            )}
-          </SummaryRow>
+          {/* With INSTAGRAM=off there is nothing to connect later, so no row unless it already is */}
+          {(state.instagram.available || isInstagramConnected(state)) && (
+            <SummaryRow label="Instagram">
+              {isInstagramConnected(state) && state.instagram.handle ? (
+                <span className="flex items-center gap-1 font-semibold text-primary">
+                  <CheckIcon className="size-4" strokeWidth={2.6} aria-hidden />
+                  {atHandle(state.instagram.handle)}
+                </span>
+              ) : (
+                <span className="text-muted-foreground">Lo conectás cuando quieras</span>
+              )}
+            </SummaryRow>
+          )}
         </dl>
       </section>
 

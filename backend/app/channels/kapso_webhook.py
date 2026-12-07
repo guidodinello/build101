@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import math
 from typing import Annotated, Any
 
 from pydantic import BaseModel, BeforeValidator, Field, ValidationError
@@ -9,6 +10,10 @@ from .base import Button, ChannelError, InboundAudio, InboundMedia, InboundMessa
 # Kapso webhook v2 (confirmed 2026-10-17): top level `message`, `conversation`,
 # `phone_number_id`. `message` has Meta-style fields plus a `kapso` block.
 MESSAGE_RECEIVED_EVENT = "whatsapp.message.received"
+# A message we sent that WhatsApp could not deliver, e.g. 131047 outside the 24 h window (#204).
+MESSAGE_FAILED_EVENT = "whatsapp.message.failed"
+# How deep `failure_codes` looks for Meta's `errors` arrays in a failed-message event.
+MAX_ERROR_DEPTH = 6
 
 # The HMAC covers the body only, so a captured body stays valid forever; one older than this is
 # acknowledged and dropped (#105). Kapso delivers within seconds and retries about twice.
@@ -24,12 +29,24 @@ def _str_or_none(value: object) -> str | None:
 
 
 def _int_or_none(value: object) -> int | None:
-    if not isinstance(value, str | int | float):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if not isinstance(value, str | int):
         return None
     try:
         return int(value)
-    except (ValueError, OverflowError):
+    except ValueError:
         return None
+
+
+def _timestamp_or_none(value: object) -> int | None:
+    """Like `_int_or_none`, but a fractional epoch is truncated, not dropped: `is_stale` counts a
+    missing timestamp as fresh, so dropping it would let the message skip the replay window."""
+    if isinstance(value, float) and math.isfinite(value):
+        return int(value)
+    return _int_or_none(value)
 
 
 def _object_or_none(value: object) -> object:
@@ -61,6 +78,11 @@ class _Audio(BaseModel):
     mime_type: str
 
 
+class _Reaction(BaseModel):
+    message_id: _OptStr = None
+    emoji: _OptStr = None
+
+
 class _Unsupported(BaseModel):
     type: object = None
 
@@ -88,11 +110,12 @@ class _Message(BaseModel):
     id: _OptStr = None
     sender: str = Field(validation_alias="from")
     type: object = None
-    timestamp: Annotated[int | None, BeforeValidator(_int_or_none)] = None
+    timestamp: Annotated[int | None, BeforeValidator(_timestamp_or_none)] = None
     text: _Block = None
     interactive: _Block = None
     image: _Block = None
     audio: _Block = None
+    reaction: _Optional[_Reaction] = None
     unsupported: _Optional[_Unsupported] = None
     kapso: _Optional[_Kapso] = None
 
@@ -162,9 +185,17 @@ def _to_inbound(webhook: _Webhook, raw: dict[str, Any], fallback_id: str | None)
                     media_id=audio.id,
                     mime_type=audio.mime_type,
                     byte_size=(kapso.media_data or _MediaData()).byte_size,
-                    provider_transcript=transcript or None,
+                    transcript=transcript or None,
                 ),
                 media=_media(audio.mime_type, kapso, audio.id),
+                **common,
+            )
+        case "reaction":
+            reaction = message.reaction or _Reaction()
+            return InboundMessage(
+                kind="reaction",
+                reaction_emoji=reaction.emoji,
+                reaction_message_id=reaction.message_id,
                 **common,
             )
         # WhatsApp announces an album with this message, then sends each photo on its own.
@@ -187,3 +218,35 @@ def _media(mime_type: str | None, kapso: _Kapso, media_id: str) -> InboundMedia:
         mime_type=mime_type,
         byte_size=(kapso.media_data or _MediaData()).byte_size,
     )
+
+
+def failed_message_id(payload: object) -> str | None:
+    """The `wamid` of the message a failed-message event is about."""
+    message = payload.get("message") if isinstance(payload, dict) else None
+    return _str_or_none(message.get("id")) if isinstance(message, dict) else None
+
+
+def failure_codes(payload: object, depth: int = 0) -> list[str]:
+    """Every WhatsApp error code in a failed-message event, in order.
+
+    Kapso's v2 event keeps Meta's message fields plus its own `kapso` block; where it puts Meta's
+    `errors` array (`[{"code": 131047, "title": ...}]`) is not confirmed, so any `errors` array is
+    read, at any depth up to `MAX_ERROR_DEPTH`.
+    """
+    if depth > MAX_ERROR_DEPTH:
+        return []
+    codes: list[str] = []
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            if key == "errors" and isinstance(value, list):
+                codes += [
+                    str(error["code"])
+                    for error in value
+                    if isinstance(error, dict) and isinstance(error.get("code"), int | str)
+                ]
+            else:
+                codes += failure_codes(value, depth + 1)
+    elif isinstance(payload, list):
+        for item in payload:
+            codes += failure_codes(item, depth + 1)
+    return codes

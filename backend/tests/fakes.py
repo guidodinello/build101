@@ -101,6 +101,7 @@ class ScriptedModel:
     structured_calls: list[list[Content]] = field(default_factory=list)
     structured_systems: list[str] = field(default_factory=list)
     fail: bool = False
+    fail_after: int | None = None  # this many replies, then every call raises LLMError
     delay_s: float = 0.0
 
     async def reply(
@@ -116,7 +117,7 @@ class ScriptedModel:
         self.thinking.append(thinking_level)
         self.tools_seen.append(tools)
         await asyncio.sleep(self.delay_s)
-        if self.fail:
+        if self.fail or (self.fail_after is not None and len(self.calls) > self.fail_after):
             raise LLMError("boom")
         return self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
 
@@ -176,6 +177,13 @@ class FakePublisher:
     )
     calls: list[dict[str, Any]] = field(default_factory=list)
     gate: asyncio.Event | None = None  # when set, publishing waits for it
+    # The follow-up checks' answers, in order (the last repeats), raising the exceptions.
+    statuses: list[PublishResult | Exception] = field(
+        default_factory=lambda: [
+            PublishResult(status="published", external_post_id="ext-1", permalink=PERMALINK)
+        ]
+    )
+    checked: list[str] = field(default_factory=list)
 
     async def ensure_profile(self, name: str, external_id: str) -> str:
         return "profile"
@@ -197,6 +205,13 @@ class FakePublisher:
         if self.gate is not None:
             await self.gate.wait()
         item = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def status(self, external_post_id: str) -> PublishResult:
+        self.checked.append(external_post_id)
+        item = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
         if isinstance(item, Exception):
             raise item
         return item
@@ -316,6 +331,7 @@ class SequenceModel:
 
     answers: list[BaseModel]
     contents: list[list[Content]] = field(default_factory=list)
+    gate: asyncio.Event | None = None  # when set, answers wait for it
 
     async def structured[T: BaseModel](
         self,
@@ -326,4 +342,6 @@ class SequenceModel:
         thinking_level: str,
     ) -> T:
         self.contents.append(list(content))
+        if self.gate is not None:
+            await self.gate.wait()
         return self.answers.pop(0)  # type: ignore[return-value]

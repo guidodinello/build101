@@ -1,6 +1,6 @@
 # How the system fits together
 
-As of 2026-10-19. This describes the code on `main`; [overview.md](overview.md), [integrations.md](integrations.md) and [agents.md](agents.md) describe the intended design and may be ahead of it.
+As of 2026-10-28. This describes the code on `main`; [overview.md](overview.md), [integrations.md](integrations.md) and [agents.md](agents.md) describe the intended design and may be ahead of it.
 
 ## Big picture
 
@@ -42,7 +42,7 @@ Each outside service sits behind a small interface (a Python `Protocol`, called 
 | `ImageGenPort` | `imagegen/gemini.py` | `imagegen/mock.py` | `IMAGE_GEN` |
 | `PublisherPort` (Instagram) | `publishing/zernio.py` | `publishing/mock.py` | `PUBLISHER` |
 
-Everything is wired together in [`backend/app/conversation/factory.py`](../../backend/app/conversation/factory.py) (`build_conversation` reads `Settings`; `build_chat` is the one place the chat graph is wired, in production and in tests; it returns the inbound `handler` and the `notify` that jobs share). It is the best first file to read. The webhook's `get_conversation()` in `channels/router.py` puts the `handler` behind a `RateLimitedHandler` (a token bucket per sender, [#106](https://github.com/guidodinello/build101/issues/106)); `notify` is not limited, since code raises those events, not the Owner.
+Everything is wired together in [`backend/app/conversation/factory.py`](../../backend/app/conversation/factory.py) (`build_conversation` reads `Settings`; `build_chat` is the one place the chat graph is wired, in production and in tests; it returns the inbound `handler` and the `notify` that jobs share). It is the best first file to read. The webhook's `get_conversation()` in `channels/router.py` puts the `handler` behind a `RateLimitedHandler` (a token bucket per sender, [#106](https://github.com/guidodinello/build101/issues/106)), and that behind a `PilotGate` (`pilot.py`, the pilot list, [#186](https://github.com/guidodinello/build101/issues/186)); `notify` is not limited, since code raises those events, not the Owner.
 
 ## WhatsApp and the backend, through Kapso
 
@@ -52,9 +52,9 @@ We never call Meta directly: Kapso sits in between and exposes a Meta-compatible
 
 1. Kapso POSTs the message. The body is capped at 256 KiB before anything else.
 2. The `X-Webhook-Signature` header is checked: an HMAC-SHA256 of the raw body with `KAPSO_WEBHOOK_SECRET`. A bad signature gets a 401.
-3. Events other than `whatsapp.message.received` get a 200 and are ignored. A 4xx would make Kapso retry.
-4. `kapso_webhook.py` turns the payload into an `InboundMessage` of kind text, button, image, audio, album or other. Voice notes arrive already transcribed by Kapso.
-5. Duplicates are dropped by WhatsApp message id (an in-memory store).
+3. `whatsapp.message.failed` (a message of ours WhatsApp couldn't deliver) is logged with its error codes. Other events besides `whatsapp.message.received` get a 200 and are ignored. A 4xx would make Kapso retry.
+4. `kapso_webhook.py` turns the payload into an `InboundMessage` of kind text, button, image, audio, album or other. Voice notes usually arrive already transcribed by Kapso.
+5. Duplicates are dropped by WhatsApp message id: in the `inbound_deliveries` table with the database, in memory without it.
 6. The backend answers 200 at once and handles the message in a background task, so Kapso never waits for the AI.
 
 **Outbound, us to Owner** (`channels/kapso.py`): `KapsoChannel` POSTs to `{KAPSO_BASE_URL}/{phone_number_id}/messages` with an `X-API-Key` header. It can send text, an image by URL, up to 3 reply buttons, mark a message read (which also shows the typing indicator), and download media the Owner sent.
@@ -63,7 +63,7 @@ We never call Meta directly: Kapso sits in between and exposes a Meta-compatible
 
 ## What happens to a message
 
-Every inbound message passes through two handlers in a row: `OnboardingGate`, which is plain code, and then `ChatHandler`, which is the AI.
+Every inbound message passes through two handlers in a row: `OnboardingGate`, which is plain code, and then `ChatHandler`, which is the AI. In front of both, `PilotGate` (`pilot.py`) answers a number not on the pilot list with the `waitlist` reply, at most once a day, and stops it there; the pilot list is `PILOT_SENDERS` plus the `pilot_senders` table, read at most once a minute ([setup.md § Pilot numbers](../implementation/setup.md#pilot-numbers)).
 
 **`OnboardingGate`** (`conversation/onboarding.py`) looks up the Business by the Owner's phone number in Postgres, then acts on its onboarding state:
 
@@ -77,7 +77,7 @@ The states and the moves between them live in one module, `onboarding/state.py`:
 **`ChatHandler`** (`conversation/chat.py`) routes each kind of message and holds the Owner's lock; the work is in three modules it calls: `PhotoBatches` (`photo_batches.py`, the photo debounce), `Turns` (`turns.py`, one orchestrator turn) and `Toolbox` (`toolbox.py`, the tools). It treats each kind of message differently:
 
 - **Photos** are downloaded, resized, and held in a 5-second batch, because WhatsApp sends an album as one message per photo. The batch is answered when the timer fires, or together with a text that arrives meanwhile.
-- **Text and voice notes** start an LLM turn. A voice note is handled as its Kapso transcript.
+- **Text and voice notes** start an LLM turn. A voice note is handled as its Kapso transcript or, when Kapso sent none and `TRANSCRIBE_FALLBACK` is on, as the transcript `VoiceNotes` gets from Gemini before the message reaches the onboarding gate and the chat ([integrations.md § Speech-to-text](integrations.md#speech-to-text)). One over `MAX_AUDIO_MB` is an event and is never transcribed.
 - **Button taps** go to `ButtonRouter` (`conversation/button_router.py`), which acts in code (approve, discard, publish, retry) and returns an event.
 - **Anything else** (stickers, stale buttons, unreadable photos) also becomes an event.
 
@@ -98,20 +98,33 @@ Timeouts are 60 s for chat and 90 s for structured calls. Server errors are retr
 
 | Agent | Where | Call | What it does |
 |---|---|---|---|
-| orchestrator | `conversation/turns.py` | `reply` with tools | Talks with the Owner; decides when to call `create_post` or `approve_post` |
+| orchestrator | `conversation/turns.py` | `reply` with tools | Talks with the Owner; decides when to call its tools (below) |
 | post_drafter | `posts/drafts.py` | `structured` | Brief, photos and Brand Brain become caption, hashtags and, for a design, each slide's headline and scene prompt |
 | asset_analyst | `agents/asset_analyst.py` | `structured` | Analyzes each photo uploaded in the wizard (background job) and each photo the Owner sends in the chat (`PhotoKeeper`), both through `assets/analysis.py` |
 | brand_strategist | `agents/brand_strategist.py` | `structured`, high thinking | Writes the Brand Brain: voice, audience, pillars, visual identity (background job) |
 | niche_analyst | `agents/niche_analyst.py` | `grounded` (URL context and Google Search) | Writes the weekly Niche Report of a niche: what its stores and articles show this week, each point with a checked source (background job) |
 | image generation | `imagegen/gemini.py`, `carousel/generator.py` | `generate_content` | Makes 4:5 slide images from scene prompts and the product photos |
 
-**The orchestrator's tool loop** (`turns.py`, `_converse`; Owner turns and event turns share one pipeline, `_run`): for up to 5 steps, send the system prompt, the history and the current message with the two tools. If Gemini answers with text, that text goes to WhatsApp. If it asks for a tool, code runs it, appends the result, and loops. Tools are declared in `conversation/tools.py` and run by `Toolbox` (`toolbox.py`), and both return at once (`{"post_id": ..., "status": "generating"}`); the slow work runs in the background, on `BackgroundWork` (`app/background.py`).
+**The orchestrator's tool loop** (`turns.py`, `_converse`; Owner turns and event turns share one pipeline, `_run`): for up to 5 steps, send the system prompt, the history and the current message with the tools. If Gemini answers with text, that text goes to WhatsApp. If it asks for a tool, code runs it, appends the result, and loops. Tools are declared in `conversation/tools.py` and run by `Toolbox` (`toolbox.py`):
+
+| Tool | What it does |
+|---|---|
+| `create_post` | Starts a Post from the Owner's photos, as they are or as a design |
+| `revise_post` | Remakes a Post the Owner already got, changing only what they asked |
+| `approve_post` | Publishes a Post, only if the Owner's own words approve it (below) |
+| `list_posts` | The Owner's Posts and their status |
+| `remember` | Saves an Owner note |
+| `forget` | Drops an Owner note |
+| `update_brand` | Changes the Brand Brain |
+| `create_video` | Makes a Reel from a Post's product photo; declared only when `VIDEO_GEN_ENABLED` is on ([ADR 0033](../decisions/0033-ai-generated-reels-veo.md)) |
+
+Tools that act on the Owner's words (all but `approve_post` and `list_posts`) are refused in an event turn. The ones that make something return at once (`{"post_id": ..., "status": "generating"}`); the slow work runs in the background, on `BackgroundWork` (`app/background.py`). A test (`tests/test_how_it_works_tools.py`) fails if a tool is missing from this table.
 
 **Code reports events, the model writes the message** ([ADR 0026](../decisions/0026-owner-messages-from-the-orchestrator.md)). When background work ends, code emits a typed event from `conversation/events.py`, such as `PostSent` or `Published`; the makers receive `notify` with each call, so none can be built without a way to tell the Owner. `Turns.notify` gives that event's note to the orchestrator as if the Owner had sent it, and the model writes the reply. Buttons are attached in code. If the model fails, a fixed Spanish fallback from `copy/messages_es.py` goes out instead. Every event reaches WhatsApp through `conversation/outbound.py`, which owns the buttons, the 1024-character body limit and the text/buttons split. Jobs and the onboarding API use the same `notify`; their three events (`BrandSummaryReady`, `JobFailed`, `BrandGenerating`) are verbatim: fixed text, no model turn.
 
 **What the Agency knows about a Business.** `knowledge/` has one interface, `Knowledge.of(sender)`, that answers with the Business's facts, latest Brand Brain, Catalog, Owner notes, conversation summary and the trend notes of its niche, all read fresh. `DbKnowledge` resolves the Owner's phone to the Business once (`business_of`) and reads everything in one session; if the database fails it logs one warning and answers with nothing known, so a turn or a post goes ahead without it. `LocalKnowledge` serves runs without a database from the in-memory notes and history, and gives every sender the Niche Report saved at `NICHE_REPORT_PATH`. `build_conversation` builds one and gives it to both the orchestrator (which renders it into the system prompt, `conversation/context.py`) and `PostMaker`.
 
-**One module owns a Post's state.** `posts/lifecycle.py` (`PostLifecycle`) is the only code that assigns `Post.status`: pending → approved → publishing → published, failed or publish_pending, plus discarded and replaced. The button router, the makers, the publisher and the chat ask it ("approve this tap", "retire this post", "may this publish?") and never compare or write status strings. It also holds the Approval inputs per Owner: the numbered list `subilo` showed (`listed`), the post the last reply asked to publish (`offered`) and whether photos came after the pending posts (`has_photos`). Posts live in memory behind it ([ADR 0005](../decisions/0005-single-instance-in-process-jobs.md)); moving them to the database changes its store, not its callers. A test (`tests/test_post_status_writes.py`) fails if another module under `posts/` or `conversation/` assigns a Post's status.
+**One module owns a Post's state.** `posts/lifecycle.py` (`PostLifecycle`) is the only code that assigns `Post.status`: pending → approved → publishing → published, failed or publish_pending (then published, failed or publish_unconfirmed after the follow-up checks), plus discarded, replaced and revising: a Post whose change is being made (`revise_post`, or `create_post` with `replaces`) is `revising` from the moment the new version starts, so no tap, "subilo" or "sí" can approve it; it becomes `replaced` when the new version arrives, or gets its old status back if that fails (#193). The button router, the makers, the publisher and the chat ask it ("approve this tap", "retire this post", "may this publish?") and never compare or write status strings. It also holds the Approval inputs per Owner: the numbered list `subilo` showed (`listed`), the post the last reply asked to publish (`offered`) and whether photos came after the pending posts (`has_photos`). Posts live in memory behind it ([ADR 0005](../decisions/0005-single-instance-in-process-jobs.md)); moving them to the database changes its store, not its callers. A test (`tests/test_post_status_writes.py`) fails if another module under `posts/` or `conversation/` assigns a Post's status.
 
 **The model cannot approve a publish on its own.** `approve_post` publishes only the post that `conversation/approval.py` allows, and that check runs in code on the Owner's own words. The publisher accepts only an `ApprovedPost`, which `PostLifecycle` hands out after that check (text) or after the [Aprobar] tap, and after a failure for [Reintentar]. "subilo" approves; "me encanta", questions and negations do not. Whatever post id the model passes, nothing else goes out ([ADR 0007](../decisions/0007-approve-every-post.md)).
 
@@ -123,11 +136,12 @@ A post is made in the background after the orchestrator calls `create_post` with
 2. **What the Agency knows.** One read of `Knowledge` (`knowledge/`, below) gives the latest Brand Brain version, the Owner's notes and the latest Niche Report of the Business's niche (its insights are the drafter's trend notes). If the database fails, the post goes ahead without them.
 3. **Copy and images.**
     - `photos` style: the drafter writes the caption, and the Owner's photos are cropped to 4:5.
-    - `design` style: the drafter writes the copy and a carousel brief. `CarouselGenerator` makes the cover first, then the other slides in parallel, each using the cover as its style reference.
+    - `design` style: the drafter writes the copy and a carousel brief. `CarouselGenerator` makes the cover first, then the other slides in parallel, each using the cover as its style reference. Each AI image call is tried at most twice. The Slide renderer (`rendering/takumi.py`) retries a 5xx or a timeout once after a short random pause, so a cold start doesn't throw away the scenes; other renderer errors are not retried.
+    - **Deadline.** Steps 2 and 3, including the wait for an image slot, must finish within `POST_DEADLINE_S` (default 240 s). Past it, the generation is cancelled (no image or render call keeps running), the Owner can ask for another Post right away, and a `PostFailed` event with reason `deadline` lets the orchestrator say it took too long and offer to try again. Sending is never cut off halfway.
 4. **Logo.** It is stamped in code (`media/images.add_logo`), never drawn by the AI ([ADR 0027](../decisions/0027-owner-logo-stamped-in-code.md)).
 5. **Send.** The JPEGs go into `PublicImages` and out to WhatsApp as numbered images, with the caption on the first.
-6. **Keep.** The post is saved through `PostLifecycle` (in memory) as `pending_approval`. If it replaces an older post, that one becomes `replaced` and can no longer be published.
-7. **Announce.** A `PostSent` event lets the orchestrator write the message, with Aprobar, Cambiar and Descartar buttons under it. If anything failed, a `PostFailed` event goes out instead.
+6. **Keep.** The post is saved through `PostLifecycle` (in memory) as `pending_approval`. If it replaces an older post, that one (`revising` since the generation started) becomes `replaced` and can no longer be published.
+7. **Announce.** A `PostSent` event lets the orchestrator write the message, with Aprobar, Cambiar and Descartar buttons under it. If anything failed, a `PostFailed` event goes out instead, with its reason (`deadline`, `image_service`, `renderer` or `failed`), and the post it would have replaced gets its old status back (`pending_approval` or `approved`). A design that fails before any image reached the Owner gives back the daily design it took. One log line per Post records how long each step took (knowledge, copy, scenes, render, send) and why it stopped.
 
 ## Publishing to Instagram, through Zernio
 
@@ -149,7 +163,7 @@ Then `PostPublisher` (`posts/publish.py`) runs a background task on `BackgroundW
     - **pending**: the outcome is unknown. It is never reported as failed and never sent again, because it may still go live.
 5. The outcome becomes an event (`Published`, `PublishFailed` or `PublishPending`), and the orchestrator tells the Owner. The Instagram link is always appended in code, whatever the model wrote.
 
-There is no Zernio webhook yet, so a post left `pending` is never confirmed later.
+6. **Follow-up.** There is no Zernio webhook yet (T29), so a post left `pending` is checked again after 1, 3, 10, 30 and 60 minutes, on `BackgroundWork` like the publish. Each check reads the post's status from Zernio (`GET /posts/{id}`); a post Zernio never returned an id for is asked for again with the same idempotency key, which replays the original post and can't publish it twice. A live post sends the link (`Published`), a failed one the failure with Reintentar (`PublishFailed`), and a check that errors waits for the next one. If no check gets a final answer, the post becomes `publish_unconfirmed`, is never republished, and a `PublishUnconfirmed` event asks the Owner once to check their account. The follow-up lives in memory with the Post, so a deploy during it loses both.
 
 ## Web onboarding and background jobs
 
@@ -165,7 +179,7 @@ Onboarding starts in WhatsApp, moves to a web wizard for the details, and ends b
 | Job | What it does | Ends with |
 |---|---|---|
 | `analyze_asset` | Runs the asset analyst on one photo | The analysis saved on `brand_assets` |
-| `generate_brand` | Waits up to 60 s for the photo analyses, then runs the brand strategist | A new `brand_brains` version, and a WhatsApp summary with Sí and Corregir algo buttons |
+| `generate_brand` | Waits up to 60 s for the photo analyses, then runs the brand strategist | A new `brand_brains` version, and a WhatsApp summary with Sí and Corregir algo buttons. The summary goes out only within 24 h of the Owner's last message (`businesses.last_inbound_at`); otherwise it waits, and `OnboardingGate` sends it before answering the Owner's next message (`conversation/brand_summary.py`, #204) |
 | `generate_niche_report` | Runs the niche analyst for one niche (`payload.niche_id`, no Business) | This week's `niche_reports` row for that niche, replaced if a retry already wrote it. Nothing is sent to the Owner |
 
 **The weekly Niche Report** (`jobs/niche.py`, [ADR 0025](../decisions/0025-weekly-niche-report.md)) has no cron. The runner's poller runs a check when it starts and then every 15 minutes: for each niche with at least one `active` Business and no report for the current week (Monday, in the niche's timezone), it queues `generate_niche_report`, unless a job for that niche is already queued, running or done this week, or two have already failed this week (each attempt runs billed Google searches). So a deploy produces the week's report at once, and a missed Monday is caught up. Every Business maps to the MVP's niche, `curated-wood-furniture-uy`, for now. The orchestrator's context and the post drafter read the latest report of the Business's niche on every turn and every post, as `<trend_notes>`, through `Knowledge`.
@@ -174,17 +188,20 @@ If the Owner taps Corregir algo, their next message is the correction, and `gene
 
 ## What survives a restart
 
-Only onboarding data is stored for good; the conversation and the posts live in memory and are lost on every restart or redeploy.
+With the database configured (`DATABASE_URL`, as in production), the onboarding data, the conversation and what the Agency learned in it survive a deploy; the Posts don't ([ADR 0030](../decisions/0030-orchestrator-memory-and-context.md)). The wiring is in `build_conversation` (`conversation/factory.py`).
 
 | Stored in Supabase (Postgres and Storage) | In memory only, lost on restart |
 |---|---|
-| Businesses, onboarding state, magic links | Conversation history (`InMemoryHistory`) |
-| Products and brand assets (wizard photos, logo) | Photos sent on WhatsApp (`InMemoryPhotos`) |
-| Brand Brain versions, Niche Reports | Posts and their status (`PostLifecycle`, over `InMemoryPosts`) |
-| Jobs | Generated JPEGs (`PublicImages`, newest 200) |
-| | Webhook dedupe store, only without `DATABASE_URL` (with it, `inbound_deliveries`) |
+| Businesses, onboarding state, magic links | Posts and their status (`PostLifecycle`, over `InMemoryPosts`) |
+| Products and Brand assets: wizard photos, the logo, and photos the Owner sent in the chat once `PhotoKeeper` keeps them | Generated JPEGs (`PublicImages`, newest 200) |
+| Brand Brain versions, Niche Reports | The short list of photos the Owner just sent (`InMemoryPhotos`) |
+| Conversation history and its Conversation summary (`DbHistory`) | The Approval inputs: the numbered list and the offered Post (`PostLifecycle`) |
+| Owner notes (`DbNotes`) | The guards and caps: `generation_in_progress`, the daily limits, the per-sender rate limit |
+| Jobs, the webhook dedupe store (`inbound_deliveries`), the pilot list (`pilot_senders`) | |
 
-A redeploy while a post is waiting means it can no longer be approved or published, and its image links return 404. The code comments point to tasks T17 and T19 to move this into the database and Storage. The guards that stop a second generation (`generation_in_progress`, the daily limits) are in memory for the same reason.
+Without the database (local development), the conversation, its summary and the Owner notes live in memory too (`InMemoryHistory`, `InMemoryNotes`), and so does the webhook dedupe store.
+
+A redeploy while a Post is waiting means it can no longer be approved or published, and its image links return 404. Tasks T17 and T19 move Posts into the database and Storage ([#181](https://github.com/guidodinello/build101/issues/181)).
 
 ## Where to read next
 

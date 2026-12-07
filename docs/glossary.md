@@ -21,6 +21,11 @@ The chat app through which the Owner talks to the assistant (e.g. WhatsApp, Tele
 _Avoid_: Platform, integration, interface
 _Status_: draft
 
+**Pilot list**:
+The WhatsApp numbers the team let into the closed pilot; only they can onboard, talk to the Agency and publish, and any other number gets one waitlist reply a day and nothing else.
+_Avoid_: Allowlist, whitelist, beta list
+_Status_: draft
+
 **Voice note**:
 An audio message the Owner records in the Channel, which the assistant reads as its transcript.
 _Avoid_: Audio, voice message, voice (reserved for the Brand Brain's brand voice)
@@ -56,6 +61,21 @@ _Status_: draft
 **Conversation summary**:
 What the Orchestrator keeps of the older part of its conversation with the Owner, once those messages leave its view. See [ADR 0030](decisions/0030-orchestrator-memory-and-context.md).
 _Avoid_: Memory, recap, context
+_Status_: draft
+
+**Template family**:
+One of the renderer's designed looks for a Post (editorial, numbers, panorama, minimal, notes, scrapbook), each with its own layouts per slide; the Art Director picks one per Post. See [ADR 0035](decisions/0035-art-director-design-rules-and-design-critic.md).
+_Avoid_: Template, theme, style
+_Status_: draft
+
+**Font pair**:
+The two typefaces every designed Post of a Business uses (one for headlines, one for text), chosen from a curated list and kept in the Brand Brain. See [ADR 0035](decisions/0035-art-director-design-rules-and-design-critic.md).
+_Avoid_: Font, typography (for the stored choice)
+_Status_: draft
+
+**Design Critic**:
+The Specialist that looks at a rendered carousel before the Owner does and asks for layout fixes or a new photo. See [ADR 0035](decisions/0035-art-director-design-rules-and-design-critic.md).
+_Avoid_: Reviewer, QA, checker
 _Status_: draft
 
 **Niche Report**:
@@ -121,6 +141,6 @@ _Avoid_: Reel order, animate button
 _Status_: draft
 
 **Approval**:
-The Owner's explicit yes to a specific Post (a tap, "subilo", or a "sí" to the question about publishing it); nothing is published without it.
+The Owner's explicit yes to a specific Post (a button tap, "subilo", a "sí" to the publish question, or a 👍 / ✅ reaction to that exact question message); nothing is published without it. Praise alone ("genial", "está muy bien") is not Approval, and a Post whose change is being made (`revising`) can't get one until its new version arrives.
 _Avoid_: Confirmation, sign-off
 _Status_: draft

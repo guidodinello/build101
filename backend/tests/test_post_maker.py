@@ -1,29 +1,41 @@
+import asyncio
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
+from typing import Any
 
+import httpx
 import pytest
 from PIL import Image
 
 from app.agents.schemas import BrandBrain
 from app.background import BackgroundWork
-from app.conversation.events import Event, Notify, PostFailed, PostSent
+from app.conversation.events import Event, Notify, PostFailed, PostSent, fallback
+from app.conversation.outbound import WHATSAPP_CAPTION_MAX
 from app.conversation.photos import LOCAL_TZ, InMemoryPhotos
-from app.knowledge.base import BusinessKnowledge, Note
+from app.copy import messages_es
+from app.imagegen.base import GeneratedImage, ImageGenBlocked, ImageGenPort
+from app.knowledge.base import BusinessKnowledge, CatalogItem, Note
 from app.media.images import POST_SIZE, image_size
 from app.media.public import PublicImages
+from app.posts.critic import DesignCritic, DesignReview, SlideReview
 from app.posts.drafts import SYSTEM_PROMPT, CarouselDraft, PostCopy, PostDrafter, SlideDraft
 from app.posts.lifecycle import PostLifecycle
-from app.posts.maker import WHATSAPP_CAPTION_MAX, PostMaker
+from app.posts.maker import PostMaker
 from app.posts.store import InMemoryPosts, Post, PostImage
+from app.rendering.base import RenderedSlide, RendererPort, SlideRender
 from app.rendering.mock import MockRenderer
+from app.rendering.takumi import TakumiRenderer
 from tests.conftest import make_image
-from tests.fakes import CountingImageGen, FakeChannel, ScriptedModel, brand_brain
+from tests.fakes import CountingImageGen, FakeChannel, ScriptedModel, SequenceModel, brand_brain
 
 SENDER = "59899000001"
 NOON = datetime(2026, 10, 17, 12, 0, tzinfo=LOCAL_TZ)
 POST_TEXT = "Mesa de roble a medida\n\n#muebles #roble"
 PHOTO_SIZES = [(100, 100), (120, 100), (140, 100)]
+JPEG = make_image((1080, 1350))
+JPEG_HEADERS = {"content-type": "image/jpeg"}
 
 
 @dataclass
@@ -32,14 +44,22 @@ class FakeKnowledge:
 
     known: BusinessKnowledge
     asked: list[str]
+    linked: list[CatalogItem]
+    asked_products: list[list[uuid.UUID]]
 
-    def __init__(self, known: BusinessKnowledge) -> None:
+    def __init__(self, known: BusinessKnowledge, linked: list[CatalogItem] | None = None) -> None:
         self.known = known
         self.asked = []
+        self.linked = linked or []
+        self.asked_products = []
 
     async def of(self, sender: str) -> BusinessKnowledge:
         self.asked.append(sender)
         return self.known if sender == SENDER else BusinessKnowledge()
+
+    async def products(self, sender: str, asset_ids: list[uuid.UUID]) -> list[CatalogItem]:
+        self.asked_products.append(asset_ids)
+        return self.linked if sender == SENDER else []
 
 
 def carousel_draft(slides: int, family: str = "editorial") -> CarouselDraft:
@@ -75,16 +95,18 @@ def recorder(events: list[Event]) -> Notify:
 
 def maker(
     model: ScriptedModel,
-    image_gen: CountingImageGen,
+    image_gen: ImageGenPort,
     photos: InMemoryPhotos,
     images: PublicImages | None = None,
     max_posts_per_day: int = 5,
     store: PostLifecycle | None = None,
     brand: BrandBrain | None = None,
-    renderer: MockRenderer | None = None,
+    renderer: RendererPort | None = None,
     notes: list[str] | None = None,
     trend_notes: str | None = None,
     knowledge: FakeKnowledge | None = None,
+    deadline_s: float = 240,
+    critic: DesignCritic | None = None,
 ) -> tuple[PostMaker, BackgroundWork]:
     """A maker and the background work to join."""
     background = BackgroundWork()
@@ -106,7 +128,9 @@ def maker(
             )
         ),
         now=lambda: NOON,
+        critic=critic,
         background=background,
+        deadline_s=deadline_s,
     )
     return posts, background
 
@@ -532,7 +556,7 @@ async def test_the_remade_post_replaces_the_old_one_only_once_it_is_sent(
         FakeChannel(),
         drop,
     )
-    assert old.status == "pending_approval"  # still generating
+    assert old.status == "revising"  # locked while its new version is made
     await background.join()
 
     assert old.status == "replaced"
@@ -801,3 +825,488 @@ async def test_the_owners_notes_reach_the_post_writer(photos: InMemoryPhotos) ->
     await background.join()
 
     assert "- Siempre mencionar el envío gratis" in model.structured_systems[0]
+
+
+TABLE = CatalogItem("Mesa Ñandubay", "$U 12.000", "Enchapada en roble, 1,80 m")
+TABLE_ASSET = uuid.uuid4()
+
+
+def products_in(request: str) -> str:
+    return request[request.index("<products>") : request.index("</products>")]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "draft"),
+    [
+        ({"style": "photos"}, PostCopy(caption="Mesa", hashtags=[])),
+        ({"style": "design"}, carousel_draft(1)),
+    ],
+)
+async def test_the_products_in_the_posts_photos_reach_the_draft(
+    photos: InMemoryPhotos, arguments: dict[str, str], draft: PostCopy | CarouselDraft
+) -> None:
+    [linked, unlinked] = photos.find(SENDER, ["f1", "f2"])[0]
+    linked.asset_id = TABLE_ASSET
+    model = ScriptedModel(drafts={type(draft): draft})
+    knowledge = FakeKnowledge(BusinessKnowledge(), linked=[TABLE])
+    posts, background = maker(model, CountingImageGen(), photos, knowledge=knowledge)
+
+    posts.create_post(
+        SENDER, {"brief": "mesa", "asset_ids": ["f1", "f2"]} | arguments, FakeChannel(), drop
+    )
+    await background.join()
+
+    assert knowledge.asked_products == [[TABLE_ASSET]]
+    products = products_in(model.structured_calls[0][0]["text"])
+    assert '"name": "Mesa Ñandubay"' in products
+    assert '"description": "Enchapada en roble, 1,80 m"' in products
+    assert '"price": "$U 12.000"' in products
+    assert unlinked.asset_id is None
+
+
+async def test_a_caption_change_gets_the_products_too(photos: InMemoryPhotos) -> None:
+    store = PostLifecycle()
+    old = sent_design(store, photos)
+    old.source_photos[0].asset_id = TABLE_ASSET
+    model = photos_model()
+    knowledge = FakeKnowledge(BusinessKnowledge(), linked=[TABLE])
+    posts, background = maker(model, CountingImageGen(), photos, store=store, knowledge=knowledge)
+
+    posts.revise_post(
+        SENDER, {"post_id": "old", "change": "más corto", "part": "caption"}, FakeChannel(), drop
+    )
+    await background.join()
+
+    assert knowledge.asked_products == [[TABLE_ASSET]]
+    assert '"name": "Mesa Ñandubay"' in products_in(model.structured_calls[0][0]["text"])
+
+
+async def test_photos_not_stored_as_brand_assets_have_no_products(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={PostCopy: PostCopy(caption="Mesa", hashtags=[])})
+    knowledge = FakeKnowledge(BusinessKnowledge(), linked=[TABLE])
+    posts, background = maker(model, CountingImageGen(), photos, knowledge=knowledge)
+
+    posts.create_post(
+        SENDER, {"brief": "mesa", "asset_ids": ["f1"], "style": "photos"}, FakeChannel(), drop
+    )
+    await background.join()
+
+    assert knowledge.asked_products == []
+    assert "<products>" not in model.structured_calls[0][0]["text"]
+
+
+@dataclass
+class HangingImageGen:
+    """An image service that never answers; counts the calls still waiting."""
+
+    calls: int = 0
+    waiting: int = 0
+
+    async def generate(
+        self,
+        prompt: str,
+        reference_images: list[bytes],
+        style_image: bytes | None = None,
+        *,
+        aspect_ratio: str | None = None,
+        image_size: str | None = None,
+    ) -> GeneratedImage:
+        self.calls += 1
+        self.waiting += 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.waiting -= 1
+        raise AssertionError("unreachable")
+
+
+async def test_a_post_past_its_deadline_fails_and_frees_the_guard(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    image_gen, channel, events = HangingImageGen(), FakeChannel(), []
+    posts, background = maker(model, image_gen, photos, deadline_s=0.05)
+    request = {"brief": "mesa", "asset_ids": ["f1"], "style": "design", "slide_count": 3}
+
+    result = posts.create_post(SENDER, request, channel, recorder(events))
+    await background.join()
+    await asyncio.sleep(0.05)
+
+    assert events == [PostFailed(result["post_id"], "design", ("f1",), "mesa", "deadline")]
+    assert "too long" in events[0].note()
+    assert (image_gen.calls, image_gen.waiting) == (1, 0)  # the cover, cancelled; no slide after
+    assert channel.images == []
+    assert posts.create_post(SENDER, request, channel, recorder(events))["status"] == "generating"
+    await background.join()
+
+
+async def test_a_render_that_fails_once_keeps_the_scenes(photos: InMemoryPhotos) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    image_gen, channel, events = CountingImageGen(), FakeChannel(), []
+    answers = iter([httpx.Response(503)])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return next(answers, httpx.Response(200, content=JPEG, headers=JPEG_HEADERS))
+
+    renderer = TakumiRenderer.from_settings(
+        "https://front.test", "s", transport=httpx.MockTransport(handle), retry_pause=(0, 0)
+    )
+    posts, background = maker(model, image_gen, photos, renderer=renderer)
+
+    posts.create_post(
+        SENDER,
+        {"brief": "mesa", "asset_ids": ["f1"], "style": "design", "slide_count": 3},
+        channel,
+        recorder(events),
+    )
+    await background.join()
+
+    assert [type(event) for event in events] == [PostSent]
+    assert len(channel.images) == 3
+    assert len(image_gen.calls) == 3  # each scene once
+
+
+@pytest.mark.parametrize(
+    ("answers", "renders"),
+    [([httpx.Response(503), httpx.Response(502)], 2), ([httpx.Response(400)], 1)],
+)
+async def test_a_render_that_keeps_failing_fails_the_post(
+    photos: InMemoryPhotos, answers: list[httpx.Response], renders: int
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
+    events: list[Event] = []
+    calls: list[httpx.Request] = []
+    pending = iter(answers)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return next(pending)
+
+    renderer = TakumiRenderer.from_settings(
+        "https://front.test", "s", transport=httpx.MockTransport(handle), retry_pause=(0, 0)
+    )
+    posts, background = maker(model, CountingImageGen(), photos, renderer=renderer)
+
+    result = posts.create_post(
+        SENDER,
+        {"brief": "mesa", "asset_ids": ["f1"], "style": "design"},
+        FakeChannel(),
+        recorder(events),
+    )
+    await background.join()
+
+    assert events == [PostFailed(result["post_id"], "design", ("f1",), "mesa", "renderer")]
+    assert fallback(events[0]) == messages_es.JOB_FAILED
+    assert len(calls) == renders
+
+
+async def test_a_design_that_fails_before_reaching_the_owner_gives_back_the_daily_design(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
+    image_gen = CountingImageGen(fail=True)
+    posts, background = maker(model, image_gen, photos, max_posts_per_day=1)
+    design = {"brief": "m", "asset_ids": ["f1"], "style": "design"}
+
+    failed = posts.create_post(SENDER, design, FakeChannel(), drop)
+    await background.join()
+    image_gen.fail = False
+    sent = posts.create_post(SENDER, design, FakeChannel(), drop)
+    await background.join()
+
+    assert failed["status"] == sent["status"] == "generating"
+    assert posts.create_post(SENDER, design, FakeChannel(), drop) == {"error": "daily_limit"}
+
+
+class FailingSecondImage(FakeChannel):
+    async def send_image(self, to: str, image_url: str, caption: str | None = None) -> str:
+        if self.images:
+            raise RuntimeError("whatsapp refused it")
+        return await super().send_image(to, image_url, caption)
+
+
+async def test_a_design_that_reached_the_owner_in_part_still_counts(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(2)})
+    events: list[Event] = []
+    posts, background = maker(model, CountingImageGen(), photos, max_posts_per_day=1)
+    design = {"brief": "m", "asset_ids": ["f1"], "style": "design", "slide_count": 2}
+
+    posts.create_post(SENDER, design, FailingSecondImage(), recorder(events))
+    await background.join()
+
+    assert [type(event) for event in events] == [PostFailed]
+    assert "1 of its images already reached the Owner" in events[0].note()
+    assert "Nothing reached the Owner" not in events[0].note()
+    assert posts.create_post(SENDER, design, FakeChannel(), drop) == {"error": "daily_limit"}
+
+
+async def test_a_design_cancelled_at_shutdown_gives_back_the_daily_design(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
+    image_gen = CountingImageGen(gate=asyncio.Event())
+    events: list[Event] = []
+    posts, background = maker(model, image_gen, photos, max_posts_per_day=1)
+    design = {"brief": "m", "asset_ids": ["f1"], "style": "design"}
+
+    posts.create_post(SENDER, design, FakeChannel(), recorder(events))
+    while not image_gen.calls:
+        await asyncio.sleep(0)
+    await background.stop()
+
+    assert events == []
+    assert posts.create_post(SENDER, design, FakeChannel(), drop)["status"] == "generating"
+
+
+def slide_fix(index: int, **changes: object) -> SlideReview:
+    fields = {
+        "index": index,
+        "verdict": "fix",
+        "problems": ["headline over the product"],
+        "layout": "keep",
+        "focus": "keep",
+        "emphasis": "keep",
+        "surface": "keep",
+        "new_scene": False,
+        "scene_note": "",
+    }
+    return SlideReview.model_validate(fields | changes)
+
+
+async def design(posts: PostMaker, background: BackgroundWork, channel: FakeChannel) -> None:
+    posts.create_post(
+        SENDER,
+        {"brief": "muebles", "asset_ids": ["f1", "f2", "f3"], "style": "design"},
+        channel,
+        drop,
+    )
+    await background.join()
+
+
+async def test_the_critics_layout_fix_is_rendered_before_the_owner_sees_the_post(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    critic = SequenceModel([DesignReview(slides=[slide_fix(2, layout="quote", focus="top")])])
+    image_gen, channel, renderer = CountingImageGen(), FakeChannel(), MockRenderer()
+    posts, background = maker(
+        model, image_gen, photos, renderer=renderer, critic=DesignCritic(critic)
+    )
+
+    await design(posts, background, channel)
+
+    assert len(renderer.slides) == 6
+    second = renderer.slides[4]
+    assert (second.index, second.layout, second.focus) == (2, "quote", "top")
+    assert len(image_gen.calls) == 3
+    assert len(channel.images) == 3
+
+
+async def test_a_broken_scene_is_generated_again_from_its_own_photo(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    fixes = [slide_fix(3, new_scene=True, scene_note="no letters on the wall")]
+    critic = SequenceModel([DesignReview(slides=fixes)])
+    image_gen, channel = CountingImageGen(), FakeChannel()
+    posts, background = maker(model, image_gen, photos, critic=DesignCritic(critic))
+
+    await design(posts, background, channel)
+
+    assert len(image_gen.calls) == 4
+    assert image_gen.calls[-1].count("Fix: no letters on the wall") == 1
+    assert [image_size(ref) for ref in image_gen.references[-1]] == [PHOTO_SIZES[2]]
+    assert len(channel.images) == 3
+
+
+async def test_a_carousel_the_critic_approves_is_rendered_once(photos: InMemoryPhotos) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    critic = SequenceModel([DesignReview(slides=[])])
+    renderer = MockRenderer()
+    posts, background = maker(
+        model, CountingImageGen(), photos, renderer=renderer, critic=DesignCritic(critic)
+    )
+
+    await design(posts, background, FakeChannel())
+
+    assert len(renderer.slides) == 3
+
+
+async def test_a_failed_review_sends_the_post_as_rendered(photos: InMemoryPhotos) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    failing = ScriptedModel()  # no DesignReview scripted: the review raises LLMError
+    channel, renderer = FakeChannel(), MockRenderer()
+    posts, background = maker(
+        model, CountingImageGen(), photos, renderer=renderer, critic=DesignCritic(failing)
+    )
+
+    await design(posts, background, channel)
+
+    assert len(renderer.slides) == 3
+    assert len(channel.images) == 3
+
+
+@dataclass
+class FailingRedo(CountingImageGen):
+    """Generates the first carousel, then fails: the redo the critic asked for is blocked."""
+
+    allowed: int = 3
+
+    async def generate(
+        self, prompt: str, reference_images: list[bytes], *args: Any, **kwargs: Any
+    ) -> GeneratedImage:
+        if len(self.calls) >= self.allowed:
+            self.calls.append(prompt)
+            raise ImageGenBlocked("SAFETY")
+        return await super().generate(prompt, reference_images, *args, **kwargs)
+
+
+async def test_a_failed_redo_sends_the_post_as_first_rendered(photos: InMemoryPhotos) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    critic = SequenceModel([DesignReview(slides=[slide_fix(2, new_scene=True)])])
+    channel, events = FakeChannel(), []
+    posts, background = maker(model, FailingRedo(), photos, critic=DesignCritic(critic))
+
+    posts.create_post(
+        SENDER,
+        {"brief": "muebles", "asset_ids": ["f1", "f2", "f3"], "style": "design"},
+        channel,
+        recorder(events),
+    )
+    await background.join()
+
+    assert len(channel.images) == 3
+    assert isinstance(events[0], PostSent)
+
+
+async def test_a_slide_the_critic_cannot_read_sends_the_post_as_rendered(
+    photos: InMemoryPhotos,
+) -> None:
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    critic = SequenceModel([DesignReview(slides=[])])
+    channel = FakeChannel()
+    renderer = BrokenRenderer()
+    posts, background = maker(
+        model, CountingImageGen(), photos, renderer=renderer, critic=DesignCritic(critic)
+    )
+
+    await design(posts, background, channel)
+
+    assert len(channel.images) == 3
+    assert critic.contents == []
+
+
+class BrokenRenderer(MockRenderer):
+    """Answers bytes that are not an image, as a misbehaving renderer could."""
+
+    async def render(self, slide: SlideRender) -> RenderedSlide:
+        await super().render(slide)
+        return RenderedSlide(image=b"not a jpeg")
+
+
+# A Post being revised (BUG-3)
+
+
+async def test_a_revision_locks_the_old_post_until_the_new_one_replaces_it(
+    photos: InMemoryPhotos,
+) -> None:
+    store = PostLifecycle()
+    old = sent_design(store, photos)
+    store.approve(SENDER, "old")
+    posts, background = maker(photos_model(), CountingImageGen(), photos, store=store)
+
+    result = posts.revise_post(
+        SENDER, {"post_id": "old", "change": "más corto", "part": "caption"}, FakeChannel(), drop
+    )
+
+    assert old.status == "revising"  # before anything is generated
+    assert store.pending(SENDER) == []
+    await background.join()
+    assert old.status == "replaced"
+    assert [post.id for post in store.pending(SENDER)] == [result["post_id"]]
+
+
+@pytest.mark.parametrize("approve_first", [False, True])
+async def test_a_failed_revision_gives_the_old_post_back_and_says_the_change_failed(
+    photos: InMemoryPhotos, approve_first: bool
+) -> None:
+    store, events = PostLifecycle(), []
+    old = sent_design(store, photos)
+    if approve_first:
+        store.approve(SENDER, "old")
+    before = old.status
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(2)})
+    posts, background = maker(model, CountingImageGen(fail=True), photos, store=store)
+
+    result = posts.revise_post(
+        SENDER,
+        {"post_id": "old", "change": "fondo verde", "part": "images"},
+        FakeChannel(),
+        recorder(events),
+    )
+    await background.join()
+
+    assert old.status == before
+    assert store.pending(SENDER) == [old]
+    [failed] = events
+    assert isinstance(failed, PostFailed) and failed.post_id == result["post_id"]
+    assert failed.replaces == "old"
+    assert "post old is back as it was" in failed.note()
+    assert fallback(failed) == messages_es.REVISION_FAILED
+
+
+async def test_a_failed_new_post_that_replaces_nothing_is_a_plain_failure(
+    photos: InMemoryPhotos,
+) -> None:
+    events: list[Event] = []
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
+    posts, background = maker(model, CountingImageGen(fail=True), photos)
+
+    posts.create_post(
+        SENDER,
+        {"brief": "mesa", "asset_ids": ["f1"], "style": "design"},
+        FakeChannel(),
+        recorder(events),
+    )
+    await background.join()
+
+    [failed] = events
+    assert isinstance(failed, PostFailed) and failed.replaces is None
+    assert fallback(failed) == messages_es.JOB_FAILED
+
+
+async def test_a_revision_that_cannot_start_leaves_the_old_post_as_it_was(
+    photos: InMemoryPhotos,
+) -> None:
+    store, gate = PostLifecycle(), asyncio.Event()
+    old = sent_design(store, photos)
+    store.approve(SENDER, "old")
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
+    posts, background = maker(model, CountingImageGen(gate=gate), photos, store=store)
+    busy = posts.create_post(
+        SENDER, {"brief": "otra", "asset_ids": ["f3"], "style": "design"}, FakeChannel(), drop
+    )
+    change = {"post_id": "old", "change": "fondo verde", "part": "images"}
+
+    result = posts.revise_post(SENDER, change, FakeChannel(), drop)
+
+    assert busy["status"] == "generating"
+    assert result == {"error": "generation_in_progress"}
+    assert old.status == "approved"
+    gate.set()
+    await background.join()
+
+    limited, _ = maker(model, CountingImageGen(), photos, store=store, max_posts_per_day=0)
+    assert limited.revise_post(SENDER, change, FakeChannel(), drop) == {"error": "daily_limit"}
+    assert limited.create_post(
+        SENDER,
+        {"brief": "otra", "asset_ids": ["f3"], "style": "design", "replaces": "old"},
+        FakeChannel(),
+        drop,
+    ) == {"error": "daily_limit"}
+    assert old.status == "approved"
+    assert store.pending(SENDER)[0] is old

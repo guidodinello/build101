@@ -25,7 +25,7 @@ When an ADR is superseded, set its Status to `superseded`, add `- Superseded by:
 | [0004](0004-frontend-nextjs-vercel.md) | Frontend in Next.js on Vercel | proposed; hand-written REST types superseded by [0034](0034-zod-api-response-schemas.md) | 2026-10-17 |
 | [0005](0005-single-instance-in-process-jobs.md) | One backend instance with in-process jobs for the MVP | proposed | 2026-10-17 |
 | [0006](0006-fixed-agent-catalog-brand-brain.md) | Fixed agent catalog personalized by a Brand Brain | proposed | 2026-10-17 |
-| [0007](0007-approve-every-post.md) | Every post needs explicit approval | proposed | 2026-10-17 |
+| [0007](0007-approve-every-post.md) | Every post needs explicit approval | proposed; reaction Approval added 2026-11-02 | 2026-10-17 |
 | [0008](0008-publishing-via-zernio.md) | Publish through Zernio | proposed | 2026-10-17 |
 | [0009](0009-branded-templates-over-real-photos.md) | Branded HTML templates over the Owner's real photos | superseded by [0018](0018-ai-image-generation-service.md) | 2026-10-17 |
 | [0010](0010-anthropic-sdk-own-orchestration.md) | Anthropic SDK with our own orchestration | superseded | 2026-10-17 |
@@ -42,7 +42,7 @@ When an ADR is superseded, set its Status to `superseded`, add `- Superseded by:
 | [0021](0021-voice-notes-kapso-transcript-gemini-fallback.md) | Voice notes via Kapso's transcript, with Gemini as fallback | proposed | 2026-10-17 |
 | [0022](0022-carousels-in-mvp.md) | Carousels with text slides are in the MVP | proposed | 2026-10-17 |
 | [0023](0023-gemini-text-llm.md) | Gemini as the text LLM | proposed | 2026-10-17 |
-| [0024](0024-mvp-single-demo-instagram-account.md) | The MVP publishes to one demo Instagram account | proposed; connect and feed import partly superseded by [0028](0028-read-instagram-with-our-meta-app.md) | 2026-10-17 |
+| [0024](0024-mvp-single-demo-instagram-account.md) | The MVP publishes to one demo Instagram account | proposed; connect and feed import partly superseded by [0028](0028-read-instagram-with-our-meta-app.md); interim publish guard added 2026-10-20 | 2026-10-17 |
 | [0025](0025-weekly-niche-report.md) | Weekly Niche Report from the niche's websites and Google Search | proposed | 2026-10-18 |
 | [0026](0026-owner-messages-from-the-orchestrator.md) | Owner messages are written by the orchestrator, from typed events | proposed | 2026-10-18 |
 | [0027](0027-owner-logo-stamped-in-code.md) | The Owner's logo is stamped on post images in code | proposed | 2026-10-18 |
@@ -53,3 +53,5 @@ When an ADR is superseded, set its Status to `superseded`, add `- Superseded by:
 | [0032](0032-instagram-first-onboarding.md) | Connect Instagram early in the wizard and let it answer for the Owner | proposed | 2026-10-18 |
 | [0033](0033-ai-generated-reels-veo.md) | AI-generated Reels from a product image with Veo, behind a flag (amends 0012) | proposed | 2026-10-19 |
 | [0034](0034-zod-api-response-schemas.md) | Check backend responses in the frontend with Zod schemas | proposed | 2026-10-19 |
+| [0035](0035-art-director-design-rules-and-design-critic.md) | The Art Director designs with rules, layout knobs and brand fonts, and a Design Critic reviews every rendered carousel (amends 0029) | proposed | 2026-10-25 |
+| [0036](0036-license-agpl-3.md) | License the repository under AGPL-3.0 | accepted | 2026-10-26 |

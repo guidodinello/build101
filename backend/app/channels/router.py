@@ -7,19 +7,20 @@ from dataclasses import replace
 from functools import cache
 from typing import Annotated
 
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request
 
-from app.background import get_background_work
+from app.background import BackgroundWork, get_background_work
 from app.config import Settings, get_settings
 from app.conversation.events import Notify
 from app.conversation.factory import Conversation, build_conversation
 from app.copy import messages_es
 from app.db.session import get_sessionmaker
 from app.media.public import get_public_images, get_public_videos
+from app.pilot import PilotGate, PilotList, get_pilot_list
 from app.publishing.factory import get_publisher
 from app.ratelimit import TURNS_BURST, TURNS_PER_MINUTE, RateLimiter
 
-from .base import ChannelError, ChannelPort, InboundMessage
+from .base import ChannelError, ChannelPort
 from .factory import build_channel
 from .inbound import (
     DbDedupeStore,
@@ -29,7 +30,15 @@ from .inbound import (
     RateLimitedHandler,
     mask,
 )
-from .kapso_webhook import MESSAGE_RECEIVED_EVENT, is_stale, parse_message, verify_signature
+from .kapso_webhook import (
+    MESSAGE_FAILED_EVENT,
+    MESSAGE_RECEIVED_EVENT,
+    failed_message_id,
+    failure_codes,
+    is_stale,
+    parse_message,
+    verify_signature,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,19 +63,22 @@ def get_clock() -> float:
 
 @cache
 def get_conversation() -> Conversation:
+    settings = get_settings()
     conversation = build_conversation(
-        get_settings(), get_public_images(), get_publisher(), get_public_videos()
+        settings, get_public_images(), get_publisher(), get_public_videos()
     )
-    # In front of everything the factory builds, the no-database chat handler included (#106).
-    # `notify` is not wrapped: it carries events raised by code, not the Owner's turns.
-    return replace(
-        conversation,
-        handler=RateLimitedHandler(
-            conversation.handler,
-            RateLimiter(TURNS_BURST, TURNS_PER_MINUTE),
-            messages_es.RATE_LIMITED,
-        ),
+    # In front of everything the factory builds, the no-database chat handler included: the rate
+    # limit (#106) and, before it, the pilot list (#186), so a number off the list never gets the
+    # limit's notice either. `notify` is not wrapped: it carries events raised by code, not the
+    # Owner's turns.
+    limited = RateLimitedHandler(
+        conversation.handler,
+        RateLimiter(TURNS_BURST, TURNS_PER_MINUTE),
+        messages_es.RATE_LIMITED,
+        background=get_background_work(),
     )
+    gate = PilotGate(limited, get_pilot_list(), messages_es.waitlist(settings.assistant_name))
+    return replace(conversation, handler=gate)
 
 
 def get_inbound_handler() -> InboundHandler:
@@ -83,8 +95,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Built at boot so a missing GEMINI_API_KEY or PUBLIC_BACKEND_URL stops the app, instead of
     # turning every webhook into a 500. Tests swap the handler through dependency_overrides.
     app.dependency_overrides.get(get_inbound_handler, get_inbound_handler)()
+    pilot: PilotList = app.dependency_overrides.get(get_pilot_list, get_pilot_list)()
+    await pilot.log_at_boot()
     yield
-    # Close the HTTP clients only if a request ever built them.
+
+
+async def close_clients() -> None:
+    """Close the Kapso and Zernio HTTP clients, only if a request ever built them."""
     for cached, get in ((get_channel, get_channel), (get_publisher, get_publisher)):
         if cached.cache_info().currsize:
             aclose = getattr(get(), "aclose", None)
@@ -112,20 +129,10 @@ async def read_capped_body(request: Request) -> bytes:
     return bytes(body)
 
 
-async def run_handler(
-    handler: InboundHandler, message: InboundMessage, channel: ChannelPort
-) -> None:
-    # Runs after the 200 went out, so nobody else would see a failure: log it with the ids only.
-    try:
-        await handler.handle(message, channel)
-    except Exception:
-        logger.exception("inbound handling failed: %s id=%s", message.kind, message.message_id)
-
-
 @router.post("/webhooks/whatsapp")
 async def whatsapp_webhook(
     request: Request,
-    background_tasks: BackgroundTasks,
+    background: Annotated[BackgroundWork, Depends(get_background_work)],
     settings: Annotated[Settings, Depends(get_settings)],
     dedupe: Annotated[DedupeStore, Depends(get_dedupe_store)],
     handler: Annotated[InboundHandler, Depends(get_inbound_handler)],
@@ -139,6 +146,9 @@ async def whatsapp_webhook(
     if not verify_signature(raw_body, x_webhook_signature, settings.kapso_webhook_secret or ""):
         raise HTTPException(status_code=401, detail="invalid signature")
 
+    if x_webhook_event == MESSAGE_FAILED_EVENT:
+        log_failed_delivery(raw_body)
+        return {"status": "logged"}
     # Other events (statuses, ...) are acknowledged and ignored: a 4xx would make Kapso retry.
     if x_webhook_event != MESSAGE_RECEIVED_EVENT:
         return {"status": "ignored"}
@@ -163,5 +173,24 @@ async def whatsapp_webhook(
     logger.info(
         "queued inbound %s id=%s from=%s", message.kind, message.message_id, mask(message.sender)
     )
-    background_tasks.add_task(run_handler, handler, message, channel)
+    # Not the request's BackgroundTasks: uvicorn waits for those before the shutdown even starts,
+    # while the job poller still claims jobs.
+    background.start(
+        handler.handle(message, channel),
+        f"inbound {message.kind} {message.message_id} from {mask(message.sender)}",
+    )
     return {"status": "ok"}
+
+
+def log_failed_delivery(raw_body: bytes) -> None:
+    """A message that never reached the Owner, logged with WhatsApp's error codes (#204)."""
+    try:
+        payload = json.loads(raw_body)
+    except ValueError:
+        logger.warning("unparseable %s payload", MESSAGE_FAILED_EVENT)
+        return
+    logger.warning(
+        "whatsapp delivery failed id=%s codes=%s",
+        failed_message_id(payload),
+        ",".join(failure_codes(payload)) or "unknown",
+    )

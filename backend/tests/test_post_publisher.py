@@ -1,14 +1,19 @@
 import asyncio
+import json
+import logging
 from datetime import datetime
 
 import pytest
 
 from app.background import BackgroundWork
-from app.conversation.factory import ChatParts, build_chat
+from app.channels.base import Button
+from app.config import Settings
+from app.conversation.factory import ChatParts, Conversation, build_chat, build_conversation
 from app.conversation.history import InMemoryHistory
 from app.copy import messages_es
-from app.media.public import PublicImages
-from app.posts.publish import MAX_RETRY_AFTER_S
+from app.media.public import PublicImages, PublicVideos
+from app.posts.publish import FOLLOW_UP_WAITS_S, MAX_RETRY_AFTER_S
+from app.posts.shared_account import SharedAccountGuard
 from app.posts.store import Post, PostImage, PostVideo
 from app.publishing.base import (
     PublisherError,
@@ -37,6 +42,8 @@ LIVE = text_reply("¡Ya está en tu Instagram! 🎉")
 PROCESSING = text_reply("Instagram lo está procesando, en un ratito aparece ⏳")
 REJECTED = text_reply("Uy, Instagram no lo aceptó. ¿Armamos otro?")
 ASK = text_reply("¿Lo subo?")
+UNCONFIRMED = text_reply("Instagram no me confirmó nada 🙈 Fijate en tu cuenta")
+STILL_PENDING = PublishResult(status="pending", external_post_id="ext-1", error="publishing")
 
 
 def approve(post_id: str) -> object:
@@ -50,6 +57,7 @@ class Rig:
         publisher: FakePublisher | MockPublisher | None = None,
         account_id: str | None = ACCOUNT_ID,
         max_images: int = 200,
+        shared_account: SharedAccountGuard | None = None,
     ) -> None:
         self.model = model
         self.publisher = publisher or FakePublisher()
@@ -68,6 +76,7 @@ class Rig:
                 renderer=MockRenderer(),
                 publisher=self.publisher,
                 images=self.images,
+                videos=PublicVideos(),
                 background=self.background,
                 public_backend_url=BASE_URL,
                 account_id=account_id,
@@ -78,6 +87,7 @@ class Rig:
                 history=self.history,
                 keep_alive_s=60.0,
                 publish_sleep=sleep,
+                shared_account=shared_account,
             )
         )
         self.photos, self.store = self.chat.photos, self.chat.lifecycle
@@ -304,7 +314,7 @@ async def test_a_voice_note_transcript_counts_as_the_owners_words() -> None:
     rig.add_post("p1")
     audio = message("audio")
     assert audio.audio
-    audio.audio.provider_transcript = "subilo"
+    audio.audio.transcript = "subilo"
 
     await rig.chat.handler.handle(audio, rig.channel)
     await rig.finish()
@@ -327,19 +337,19 @@ async def test_without_an_instagram_account_nothing_is_published() -> None:
 
 
 async def test_pending_is_not_reported_as_a_failure_and_is_not_published_again() -> None:
-    pending = PublishResult(status="pending", external_post_id="ext-1", error="still publishing")
     rig = Rig(
-        ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING]),
-        FakePublisher(results=[pending]),
+        ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, UNCONFIRMED]),
+        FakePublisher(results=[STILL_PENDING], statuses=[STILL_PENDING]),
     )
     rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
-    assert rig.said == [STARTED.text, PROCESSING.text]
-    assert status(rig, "p1") == "publish_pending"
+    assert rig.said == [STARTED.text, PROCESSING.text, UNCONFIRMED.text]
+    assert status(rig, "p1") == "publish_unconfirmed"
     assert len(rig.publisher.calls) == 1
+    assert rig.publisher.checked == ["ext-1"] * len(FOLLOW_UP_WAITS_S)
 
 
 @pytest.mark.parametrize(
@@ -377,7 +387,7 @@ async def test_a_timeout_is_retried_once_with_the_same_key() -> None:
 
 async def test_a_timeout_that_repeats_is_unknown_not_failed() -> None:
     rig = Rig(
-        ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING]),
+        ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, UNCONFIRMED]),
         FakePublisher(results=[PublishRetryable("timeout")]),
     )
     rig.add_post("p1")
@@ -385,9 +395,10 @@ async def test_a_timeout_that_repeats_is_unknown_not_failed() -> None:
     await rig.say("subilo")
     await rig.finish()
 
-    assert len(rig.publisher.calls) == 2
-    assert rig.said[-1] == PROCESSING.text
-    assert status(rig, "p1") == "publish_pending"
+    assert rig.said == [STARTED.text, PROCESSING.text, UNCONFIRMED.text]
+    # The publish tried twice, then each follow-up asked again with the same key: never twice.
+    assert [call["key"] for call in rig.publisher.calls] == ["p1"] * (2 + len(FOLLOW_UP_WAITS_S))
+    assert status(rig, "p1") == "publish_unconfirmed"
 
 
 @pytest.mark.parametrize(
@@ -501,10 +512,288 @@ async def test_when_the_model_is_down_the_owner_still_hears_how_it_ended(
     gate.set()
     await rig.finish()
 
-    assert rig.said == [STARTED.text, fallback]
+    assert rig.said[:2] == [STARTED.text, fallback]
     texts = [
         step["content"][0]["text"]
         for step in await rig.history.get(SENDER)
         if step["type"] == "user_input"
     ]
-    assert f'The Owner was told: "{fallback}"' in texts[-1]
+    assert any(f'The Owner was told: "{fallback}"' in text for text in texts)
+
+
+OTHER_OWNER = "59899000009"
+NOT_CONNECTED = text_reply("Todavía no puedo publicar en tu Instagram 🙈")
+
+
+def test_the_shared_account_guard_names_one_owner_whatever_the_formatting() -> None:
+    named = SharedAccountGuard("+598 99 000 001", open_when_unset=False)
+
+    assert named.allows(SENDER)
+    assert not named.allows(OTHER_OWNER)
+    assert not SharedAccountGuard(None, open_when_unset=False).allows(SENDER)
+    assert SharedAccountGuard(None, open_when_unset=True).allows(SENDER)
+
+
+async def test_the_owner_named_for_the_shared_account_publishes_as_before() -> None:
+    rig = Rig(
+        ScriptedModel(replies=[approve("p1"), STARTED, LIVE]),
+        shared_account=SharedAccountGuard(SENDER, open_when_unset=False),
+    )
+    rig.add_post("p1")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert [call["account_id"] for call in rig.publisher.calls] == [ACCOUNT_ID]
+    assert status(rig, "p1") == "published"
+
+
+@pytest.mark.parametrize("owner", [OTHER_OWNER, None])
+async def test_another_owners_approval_in_words_publishes_nothing_and_is_not_connected(
+    owner: str | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = Rig(
+        ScriptedModel(replies=[approve("p1"), NOT_CONNECTED]),
+        shared_account=SharedAccountGuard(owner, open_when_unset=False),
+    )
+    rig.add_post("p1")
+
+    with caplog.at_level(logging.WARNING, logger="app.posts.publish"):
+        await rig.say("subilo")
+        await rig.finish()
+
+    assert rig.publisher.calls == []
+    assert status(rig, "p1") == "pending_approval"
+    result = rig.model.calls[1][-1]
+    assert result["type"] == "function_result"
+    assert json.loads(result["result"]) == {"error": "need_ig"}
+    assert rig.said == [NOT_CONNECTED.text]
+    assert "not the Owner of the shared account" in caplog.text
+    assert SENDER not in caplog.text
+
+
+def chat_settings(**changes: object) -> Settings:
+    return Settings(
+        inbound_handler="chat",
+        gemini_api_key="key",
+        public_backend_url="https://backend.test",
+        **changes,
+    )
+
+
+def test_the_chat_publishes_behind_the_guard_from_the_settings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    named = build_conversation(
+        chat_settings(env="prod", zernio_owner_phone=SENDER),
+        PublicImages(),
+        MockPublisher(),
+        PublicVideos(),
+    )
+    with caplog.at_level(logging.WARNING, logger="app.conversation.factory"):
+        unnamed = build_conversation(
+            chat_settings(env="prod"), PublicImages(), MockPublisher(), PublicVideos()
+        )
+    local = build_conversation(chat_settings(), PublicImages(), MockPublisher(), PublicVideos())
+
+    def guard(conversation: Conversation) -> SharedAccountGuard:
+        return conversation.handler._buttons._publisher._shared_account
+
+    assert guard(named) == SharedAccountGuard(SENDER, open_when_unset=False)
+    assert guard(unnamed) == SharedAccountGuard(None, open_when_unset=False)
+    assert guard(local) == SharedAccountGuard(None, open_when_unset=True)
+    assert "without ZERNIO_OWNER_PHONE: nobody can publish" in caplog.text
+
+
+FAILED_AGAIN = text_reply("Uy, Instagram no lo aceptó. ¿Lo intento de nuevo?")
+LIVE_NOW = PublishResult(status="published", external_post_id="ext-1", permalink=PERMALINK)
+
+
+def processing_rig(statuses: list[PublishResult | Exception], *replies: object) -> Rig:
+    return Rig(
+        ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, *replies]),
+        FakePublisher(results=[STILL_PENDING], statuses=statuses),
+    )
+
+
+async def test_a_post_still_processing_that_goes_live_sends_the_link_once() -> None:
+    rig = processing_rig([LIVE_NOW], LIVE)
+    post = rig.add_post("p1")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert rig.said == [STARTED.text, PROCESSING.text, f"{LIVE.text}\n{PERMALINK}"]
+    assert (post.status, post.permalink) == ("published", PERMALINK)
+    assert rig.publisher.checked == ["ext-1"]
+    assert len(rig.publisher.calls) == 1
+
+
+async def test_a_post_still_processing_that_fails_offers_reintentar_and_it_publishes_again() -> (
+    None
+):
+    rig = processing_rig(
+        [PublishResult(status="failed", external_post_id="ext-1", error="media fetch")],
+        FAILED_AGAIN,
+        STARTED,
+        LIVE,
+    )
+    rig.publisher.results = [STILL_PENDING, LIVE_NOW]
+    rig.add_post("p1")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert status(rig, "p1") == "failed"
+    assert rig.said[-1] == FAILED_AGAIN.text
+    assert rig.channel.buttons[-1][2] == ["post_retry:p1"]
+
+    tap = message("interactive").model_copy(
+        update={"button": Button(id="post_retry:p1", title=messages_es.BUTTON_RETRY)}
+    )
+    await rig.chat.handler.handle(tap, rig.channel)
+    await rig.finish()
+
+    assert status(rig, "p1") == "published"
+    assert [call["key"] for call in rig.publisher.calls] == ["p1", "p1-r2"]
+
+
+async def test_follow_up_checks_grow_apart_and_stop_at_the_first_final_outcome() -> None:
+    rig = processing_rig([STILL_PENDING, STILL_PENDING, LIVE_NOW], LIVE)
+    rig.add_post("p1")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert rig.sleeps == list(FOLLOW_UP_WAITS_S[:3])
+    assert tuple(sorted(FOLLOW_UP_WAITS_S)) == FOLLOW_UP_WAITS_S
+    assert len(rig.publisher.checked) == 3
+    assert status(rig, "p1") == "published"
+
+
+@pytest.mark.parametrize(
+    "error", [PublishRetryable("zernio down"), PublisherError("zernio 404: gone")]
+)
+async def test_a_check_that_errors_is_tried_at_the_next_interval_and_reports_nothing(
+    error: Exception,
+) -> None:
+    rig = processing_rig([error, LIVE_NOW], LIVE)
+    rig.add_post("p1")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert rig.said == [STARTED.text, PROCESSING.text, f"{LIVE.text}\n{PERMALINK}"]
+    assert rig.sleeps == list(FOLLOW_UP_WAITS_S[:2])
+    assert status(rig, "p1") == "published"
+
+
+async def test_a_post_with_no_provider_id_is_asked_for_with_its_own_key() -> None:
+    no_id = PublishRetryable("accepted, but no post id")
+    results: list[PublishResult | Exception] = [no_id, no_id, STILL_PENDING]
+    rig = Rig(
+        ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, LIVE]),
+        FakePublisher(results=results, statuses=[LIVE_NOW]),
+    )
+    rig.add_post("p1")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    # The follow-up's replay gave the post's id, so the next check reads it instead.
+    assert [call["key"] for call in rig.publisher.calls] == ["p1", "p1", "p1"]
+    assert rig.publisher.checked == ["ext-1"]
+    assert status(rig, "p1") == "published"
+
+
+@pytest.mark.parametrize("kind", ["image", "carousel", "reel"])
+async def test_every_format_is_followed_up(kind: str) -> None:
+    rig = processing_rig([LIVE_NOW], LIVE)
+    post = rig.add_post("p1", slides=3 if kind == "carousel" else 1)
+    if kind == "reel":
+        post.video = PostVideo("/media/v1.mp4", b"mp4")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert rig.publisher.calls[0]["media"].format == kind
+    assert post.status == "published"
+
+
+class TwoPostsPublisher(FakePublisher):
+    """Each post's checks answer on their own: p1's goes live, p2's fails."""
+
+    async def status(self, external_post_id: str) -> PublishResult:
+        self.checked.append(external_post_id)
+        if external_post_id == "ext-p1":
+            return PublishResult(status="published", external_post_id="ext-p1", permalink=PERMALINK)
+        return PublishResult(status="failed", external_post_id="ext-p2", error="rejected")
+
+
+async def test_two_posts_still_processing_are_followed_independently() -> None:
+    publisher = TwoPostsPublisher(
+        results=[
+            PublishResult(status="pending", external_post_id="ext-p1"),
+            PublishResult(status="pending", external_post_id="ext-p2"),
+        ]
+    )
+    rig = Rig(ScriptedModel(replies=[text_reply("ok")]), publisher)
+    p1, p2 = rig.add_post("p1"), rig.add_post("p2")
+
+    assert rig.chat.lifecycle.approve(SENDER, "p1") and rig.chat.lifecycle.approve(SENDER, "p2")
+    rig.publishing.publish_approved(SENDER, "p1", rig.channel, drop_event)
+    rig.publishing.publish_approved(SENDER, "p2", rig.channel, drop_event)
+    await rig.finish()
+
+    assert sorted(publisher.checked) == ["ext-p1", "ext-p2"]
+    assert (p1.status, p2.status) == ("published", "failed")
+
+
+async def drop_event(sender: str, event: object, channel: object) -> None:
+    """A notify for tests that don't look at the messages."""
+
+
+LIVE_NO_LINK = PublishResult(
+    status="pending", external_post_id="ext-1", error="no permalink yet", live=True
+)
+
+
+async def test_a_post_live_whose_link_never_comes_ends_published_not_unconfirmed() -> None:
+    rig = processing_rig([LIVE_NO_LINK], LIVE)
+    post = rig.add_post("p1")
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert (post.status, post.permalink) == ("published", None)
+    assert rig.publisher.checked == ["ext-1"] * len(FOLLOW_UP_WAITS_S)
+    assert rig.said[-1] == LIVE.text
+
+
+class BusyInstancePublisher(FakePublisher):
+    """Newer images keep arriving between checks; records whether the post's image was served."""
+
+    def __init__(self, images: PublicImages, path: str) -> None:
+        super().__init__(results=[STILL_PENDING], statuses=[STILL_PENDING, LIVE_NOW])
+        self.images, self.path, self.served = images, path, []
+
+    async def status(self, external_post_id: str) -> PublishResult:
+        token = self.path.removeprefix("/media/").removesuffix(".jpg")
+        self.served.append(self.images.get(token) is not None)
+        for _ in range(3):
+            self.images.add(b"newer")
+        return await super().status(external_post_id)
+
+
+async def test_a_post_still_processing_keeps_its_media_served_at_every_check() -> None:
+    rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, LIVE]), max_images=2)
+    post = rig.add_post("p1")
+    rig.publisher = rig.publishing._publisher = BusyInstancePublisher(
+        rig.images, post.images[0].path
+    )
+
+    await rig.say("subilo")
+    await rig.finish()
+
+    assert rig.publisher.served == [True, True]
+    assert post.status == "published"

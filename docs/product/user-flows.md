@@ -31,7 +31,7 @@ stateDiagram-v2
     active --> active
 ```
 
-The states and these moves are owned by one module, `backend/app/onboarding/state.py`: nothing else writes `onboarding_state`. A failed first brand stays in `generating_brand` (the Owner gets `job_failed` with a retry button); a failed revision puts the Business back in the state it was in.
+The states and these moves are owned by one module, `backend/app/onboarding/state.py`: nothing else writes `onboarding_state`. A failed first brand stays in `generating_brand` (the Owner gets `job_failed` with a retry button); a failed revision puts the Business back in the state it was in. A brand job a restart interrupts runs again once before it counts as failed, and a Business still in `generating_brand` with nothing left to finish it gets a new brand job when the backend starts ([overview.md § Background jobs](../architecture/overview.md#background-jobs)).
 
 While `onboarding_state != active`, inbound messages are handled by the **onboarding router** (deterministic copy + light LLM for free-text answers). Once `active`, they go to the **orchestrator**.
 
@@ -89,11 +89,14 @@ If the owner writes something unrelated while `awaiting` is set (e.g. a new requ
 
 Trigger: a phone number with no `businesses` row sends any message (in the demo: "Hola").
 
+Before this flow, and before any other: a number not on the pilot list (#186, [setup.md § Pilot numbers](../implementation/setup.md#pilot-numbers)) gets the `waitlist` reply, at most once a day, and nothing else. No `businesses` row, no link, no AI call; an existing Business whose number left the list keeps its data and gets the same reply.
+
 1. System creates `businesses` row (`onboarding_state = new`, `owner_phone`), stores the message.
 2. Bot sends the welcome (who it is, what it does, that nothing is published without approval) and asks for the business name. State → `awaiting_name`.
 3. Owner replies with the name ("Muebles Ramírez").
 4. Bot confirms, creates a magic link (`/o/{token}`, valid 7 days, reusable until the form is submitted) and sends it with a short explanation: "5 minutos, desde el celu". State → `awaiting_web_form`.
 5. If the owner writes again before finishing the form, the bot answers briefly and re-sends the link. It doesn't try to run the orchestrator yet.
+6. Photos sent at any point before the form is submitted (often the owner's first move: "me llegó esta mesa") are kept like chat photos (Flow 9): each is stored as a `brand_assets` row (`kind = photo`, `source = whatsapp`, its caption as the owner's hint) and described by the Asset Analyst, so the orchestrator can use them once onboarding is done. An album gets one reply, fixed copy (`photos_kept_*`): the photos are saved, plus what is still missing (the welcome or the name question, or the wizard link when a reminder is due). Up to 15 photos are kept per Business before the form (like the wizard's photo step); past that a photo still gets a reply, which says it arrived without saying it was kept, and isn't stored or described; an album the cap cuts short is told how many were kept. A photo that is too big or unreadable gets the same answer as in the chat. These photos don't show in the wizard's photo step and don't count toward its minimum, and they aren't linked to Products (the Catalog doesn't exist yet). Needs the database and Storage; without them the bot answers a photo as any other message.
 
 ## Flow 2 — Web onboarding form (Must)
 
@@ -102,13 +105,13 @@ Opened from the magic link on the owner's phone. Short, mobile-first wizard of 6
 | Step | Fields | Notes |
 |---|---|---|
 | 1. Tu negocio | Name (prefilled), category (chips), one-line description, city/zone (optional) | Category list: Muebles y deco, Gastronomía, Indumentaria, Belleza, Servicios, Otro (free text). No Instagram handle: the connect in step 2 fills it in. Examples in later steps follow the category |
-| 2. Conectá Instagram | Button → Instagram's consent screen (our Meta app, Instagram Login, read only) → the backend callback → returns to the wizard with ✅ @handle | Reads the account for the Brand Brain ([ADR 0028](../decisions/0028-read-instagram-with-our-meta-app.md)); publishing still goes to the demo account ([ADR 0024](../decisions/0024-mvp-single-demo-instagram-account.md)). Skippable ("No tengo, o lo hago después"). Copy: nothing is published without approval on WhatsApp, they log in on Instagram's page and we never see their password, and we bring their photos and captions to learn their style. A refused consent comes back with an error and the button to retry. The import runs while the owner goes on |
+| 2. Conectá Instagram | Button → Instagram's consent screen (our Meta app, Instagram Login, read only) → the backend callback → returns to the wizard with ✅ @handle | Reads the account for the Brand Brain ([ADR 0028](../decisions/0028-read-instagram-with-our-meta-app.md)); publishing still goes to the demo account ([ADR 0024](../decisions/0024-mvp-single-demo-instagram-account.md)). Skippable ("No tengo, o lo hago después"). Copy: nothing is published without approval on WhatsApp, they log in on Instagram's page and we never see their password, and we bring their photos and captions to learn their style. A note above the button says it needs a professional account (empresa o creador), free to switch to, with a link to Instagram's help. A refused consent, or an account we can't read (personal, or the tester invite not accepted), comes back with its own copy, the button to retry and the skip. A consent that comes back late or in another browser lands on a short page with "Volver a WhatsApp". Shown only to Businesses allowed to connect (`INSTAGRAM_CONNECT_SENDERS`, [#199](https://github.com/guidodinello/build101/issues/199)); for the rest the business step leads to products. The import runs while the owner goes on |
 | 3. Productos | Up to 5 products/services (≥ 1): name, short description (optional), price (optional), and up to 5 photos of that product (optional) | "¿Qué es lo que más vendés? Hasta 5, los que más te importa vender." A product's photos are linked to it (`asset_products`, `source = 'owner'`), so the agents know which photos show which product without guessing. More can be added later from the chat or the dashboard (Flows 11–12, Could) |
 | 4. Tus fotos | At least 3 photos in all, counting the products' photos from step 3 and the ones imported from Instagram; up to 15 uploads; here the rest (workshop, team, finished work); no videos | Show thumbnails and upload progress, a "7 fotos" counter and "Mínimo 3" (plus "2 de tus productos" when step 3 has photos, which aren't repeated in the grid). Imported photos show under "De @handle", with ✕ to drop one; the step polls for up to 90 s while the import runs. "Uso tus fotos reales, sin cambiar tu producto" |
 | 5. Tu marca | Live post preview; logo upload (optional); brand colors (auto-detected from logo, editable as swatches); "¿Cómo te describirían tus clientes?" (1 to 3 word chips, suggested by category, or their own) | Colors are extracted server-side from the logo right after upload. "Todavía no tengo logo ni colores" skips logo and colors: the Brand Brain starts with neutral default colors, and Flow 13 (Could) builds them in the chat |
 | 6. Preferencias | Questionnaire (see below) | All taps except the two optional texts. With Instagram connected, the tone questions are hidden behind "Prefiero elegirlo yo" and sent as null, so the Brand Strategist learns the tone from the captions |
 | 6b. Trajimos tu feed | Grid of the photos and videos imported from the connected Instagram feed; the owner unticks what not to use | **Not built**: the import runs automatically after step 2 and its photos show in step 4's grid, where the owner can drop them ([ADR 0032](../decisions/0032-instagram-first-onboarding.md)) |
-| ¡Listo! | Summary (Products, colors, photos with how many came from Instagram, Instagram handle) + "Volver a WhatsApp" (wa.me deep link) | Submitting triggers Flow 3 |
+| ¡Listo! | Summary (Products, colors, photos with how many came from Instagram, Instagram handle) + "Volver a WhatsApp" (wa.me deep link with "Listo" already typed: sending it reopens WhatsApp's 24 h window for the summary, [#204](https://github.com/guidodinello/build101/issues/204); the header's WhatsApp link has no text) | Submitting triggers Flow 3 |
 
 Questionnaire (step 6):
 
@@ -123,13 +126,13 @@ Questionnaire (step 6):
 
 Posts per week is no longer asked: nothing schedules yet (T30), and the Brand Brain defaults to 3.
 
-On submit: `POST /api/o/{token}/complete` → state `generating_brand` → Flow 3 starts in the background.
+On submit: `POST /api/o/{token}/complete` → state `generating_brand` → Flow 3 starts in the background. A number not on the pilot list can't save a step or submit (`403 not_in_pilot` from its first save): nothing is uploaded, analysed or imported, and no brand generation starts.
 
 ## Flow 3 — Brand Brain generation and confirmation (Must)
 
 1. *System runs the Asset Analyst on each uploaded photo that doesn't have an analysis yet (parallel, max 5 concurrent).*
 2. *System runs the Brand Strategist with all onboarding data + asset descriptions → Brand Brain v1 (saved, versioned).*
-3. Bot sends `brand_generating` right after submit, then `brand_summary`: the Brand Strategist's short summary (tone in 3 words, audience, 3 content pillars, colors as text, the current promo if the owner gave one) + buttons `[Sí, es mi marca]` `[Corregir algo]`. State → `awaiting_brand_confirmation`.
+3. Bot sends `brand_generating` right after submit, then `brand_summary`: the Brand Strategist's short summary (tone in 3 words, audience, 3 content pillars, colors as text, the current promo if the owner gave one) + buttons `[Sí, es mi marca]` `[Corregir algo]`. State → `awaiting_brand_confirmation`. The summary goes out only inside WhatsApp's 24 h window (the Owner wrote less than 24 h ago). Otherwise, or when its send fails, it waits, and the Owner's next message (the "Listo" from the done screen, or anything else) gets it first, with its buttons, and is then answered as usual; it goes out once ([#204](https://github.com/guidodinello/build101/issues/204)).
 4. `[Sí, es mi marca]` → state `active` → bot sends `ready_open_chat` ("¡Listo, ya conozco tu marca! ¿En qué te puedo ayudar hoy?"), no buttons. The chat is open: the next message is a normal orchestrator turn (F1.10).
 5. `[Corregir algo]` → `awaiting = brand_correction` → owner writes the correction → *Brand Strategist runs in "revise" mode (Brand Brain v2)* → back to step 3 (F2.6, Could; without it the bot notes the correction and keeps the summary).
 
@@ -258,7 +261,7 @@ If several Posts are `pending_approval`, the orchestrator asks which one, showin
    If not (ad-hoc) → bot sends `publish_when_adhoc`.
 2. `[Publicar ahora]` → status `publishing` → Publisher service → on success `published`, store `external_post_id` + `permalink` → bot sends `published` with the permalink. A Reel goes out as a single-video Reel through Zernio; Instagram processes the video for up to a few minutes, so the Post stays `publishing` until the provider reports it.
 3. `[Programar]` → if planned date exists, use it; otherwise `awaiting = schedule_time` → owner: "el jueves a las 8 de la noche" → orchestrator parses to ISO datetime in the business timezone (`America/Montevideo`) → confirm → provider schedules → status `scheduled` → bot sends `scheduled`. When the provider later reports the publish, the bot sends `published` (only deliverable inside the 24-hour window, see [integrations.md](../architecture/integrations.md#receiving)).
-4. No Instagram connected → bot sends `need_ig`. The post stays `approved`. In the MVP Instagram is always "connected": the demo account comes from env ([ADR 0024](../decisions/0024-mvp-single-demo-instagram-account.md)), so this path only fires with `PUBLISHER=zernio` and no `ZERNIO_ACCOUNT_ID`. After the MVP it is the path for a Business that has not connected.
+4. No Instagram connected → bot sends `need_ig`. The post stays `approved`. In the MVP Instagram is always "connected": the demo account comes from env ([ADR 0024](../decisions/0024-mvp-single-demo-instagram-account.md)), so this path only fires with `PUBLISHER=zernio` and no `ZERNIO_ACCOUNT_ID`, or for an Owner other than `ZERNIO_OWNER_PHONE` while every Post goes to that shared account (the interim guard in [ADR 0024](../decisions/0024-mvp-single-demo-instagram-account.md#interim-publish-guard-2026-10-20)). After the MVP it is the path for a Business that has not connected.
 5. Failure → status `failed` → bot sends `publish_failed`.
 
 ## Flow 9 — Owner sends a photo in the chat (Must; videos Could)

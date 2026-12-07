@@ -1,6 +1,9 @@
+import asyncio
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import select
@@ -37,8 +40,9 @@ from app.jobs.asset import analyze_asset
 from app.jobs.brand import generate_brand
 from app.jobs.queue import enqueue, retry_failed
 from app.jobs.runner import JobContext, JobRunner
+from app.jobs.setup import NOTIFY_ON_FAILURE, REQUEUE_IF_INTERRUPTED, UNDO
 from app.llm.client import Step, user_step
-from app.media.public import PublicImages
+from app.media.public import PublicImages, PublicVideos
 from app.posts.lifecycle import PostLifecycle
 from app.publishing.mock import MOCK_ACCOUNT_ID, MockPublisher
 from app.rendering.mock import MockRenderer
@@ -76,6 +80,8 @@ async def add_business(
             one_liner="Muebles restaurados",
             location="Montevideo",
             onboarding_state=state,
+            # The Owner just wrote: the summary can go out (#204).
+            last_inbound_at=datetime.now(UTC),
             onboarding_data={
                 "brand": {"three_words": ["a", "b", "c"], "colors": ["#2f3e2c"]},
                 "preferences": {"goal": "sales", "posts_per_week": 3, "avoid": "precios"},
@@ -103,7 +109,9 @@ def runner(
         channel,
         model or SequenceModel([]),
         notify or FixedReplies(DbHistory(sessions)),
-        notify_on_failure=frozenset({"generate_brand"}),
+        NOTIFY_ON_FAILURE,
+        REQUEUE_IF_INTERRUPTED,
+        UNDO,
         background=background,
         **options,
     ), background
@@ -143,6 +151,38 @@ async def test_a_queued_job_runs_and_records_its_result(
     assert (job.status, job.result, job.error) == ("succeeded", {"done": True}, None)
     assert job.started_at and job.finished_at
     assert seen == [{"n": 1}]
+
+
+async def test_a_finalize_db_error_clears_running_id_and_marks_job_failed(
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    business = await add_business(sessions)
+    job_id = await queue(sessions, "analyze_asset", business)
+
+    async def ok(context: JobContext, payload: dict[str, Any]) -> dict[str, Any]:
+        return {"done": True}
+
+    original_commit = AsyncSession.commit
+    commit_count = 0
+
+    async def fail_finalization_commit(self: AsyncSession) -> None:
+        nonlocal commit_count
+        commit_count += 1
+        if commit_count == 2:
+            raise SQLAlchemyError("simulated finalization commit failure")
+        await original_commit(self)
+
+    monkeypatch.setattr(AsyncSession, "commit", fail_finalization_commit)
+    jobs, background = runner(sessions, {"analyze_asset": ok}, FakeChannel())
+
+    await jobs.run_due()
+    await background.join()
+
+    job = await job_row(sessions, job_id)
+    assert jobs._running_ids == set()
+    assert job.status == "failed"
+    assert "finalization failed" in (job.error or "")
 
 
 async def test_a_failed_job_tells_the_owner_with_a_retry_button(
@@ -229,7 +269,71 @@ async def test_only_free_slots_are_claimed(sessions: async_sessionmaker[AsyncSes
     await background.join()
 
 
-async def test_jobs_left_running_by_a_restart_are_failed(
+async def test_once_stopped_the_poller_claims_no_new_job_and_ends_on_its_own(
+    sessions: async_sessionmaker[AsyncSession], caplog: pytest.LogCaptureFixture
+) -> None:
+    business, ran = await add_business(sessions), asyncio.Event()
+
+    async def ok(context: JobContext, payload: dict[str, Any]) -> None:
+        ran.set()
+
+    before = await queue(sessions, "analyze_asset", business)
+    jobs, background = runner(sessions, {"analyze_asset": ok}, FakeChannel(), poll_interval_s=0.01)
+    await jobs.start()
+    await asyncio.wait_for(ran.wait(), timeout=2)
+
+    jobs.stop()
+    after = await queue(sessions, "analyze_asset", business)
+    await asyncio.sleep(0.1)
+    with caplog.at_level(logging.WARNING, logger="app.background"):
+        await background.drain(timeout_s=1)
+
+    assert (await job_row(sessions, before)).status == "succeeded"
+    assert (await job_row(sessions, after)).status == "queued"
+    assert await jobs.run_due() == 0
+    assert "shutdown deadline passed" not in caplog.text
+
+
+async def test_a_brand_being_written_at_shutdown_still_reaches_the_owner(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    business, channel, gate = await add_business(sessions), FakeChannel(), asyncio.Event()
+    model = SequenceModel([brand_brain(whatsapp_summary="• *Cómo hablamos:* cálidos")], gate=gate)
+    job_id = await queue(sessions, "generate_brand", business)
+    jobs, background = runner(sessions, {"generate_brand": generate_brand}, channel, model)
+    assert await jobs.run_due() == 1
+
+    jobs.stop()
+    asyncio.get_running_loop().call_later(0.05, gate.set)
+    await background.drain(timeout_s=5)
+
+    assert (await job_row(sessions, job_id)).status == "succeeded"
+    assert [body for _, body, _ in channel.buttons] == [
+        messages_es.brand_summary("Katei", "• *Cómo hablamos:* cálidos")
+    ]
+
+
+async def test_a_job_still_running_at_the_deadline_is_cancelled_and_logged_with_its_ids(
+    sessions: async_sessionmaker[AsyncSession], caplog: pytest.LogCaptureFixture
+) -> None:
+    business = await add_business(sessions)
+
+    async def stuck(context: JobContext, payload: dict[str, Any]) -> None:
+        await asyncio.Event().wait()
+
+    job_id = await queue(sessions, "generate_brand", business)
+    jobs, background = runner(sessions, {"generate_brand": stuck}, FakeChannel())
+    assert await jobs.run_due() == 1
+
+    jobs.stop()
+    with caplog.at_level(logging.WARNING, logger="app.background"):
+        await asyncio.wait_for(background.drain(timeout_s=0.1), timeout=2)
+
+    assert f"job {job_id} (generate_brand) for business {business.id}" in caplog.text
+    assert (await job_row(sessions, job_id)).status == "queued"
+
+
+async def test_only_jobs_left_running_long_enough_are_taken_for_dead(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     business = await add_business(sessions)
@@ -238,19 +342,21 @@ async def test_jobs_left_running_by_a_restart_are_failed(
             business_id=business.id,
             kind="analyze_asset",
             status="running",
+            attempts=1,
             started_at=datetime.now(UTC) - timedelta(minutes=10),
         )
         fresh = Job(
             business_id=business.id,
             kind="analyze_asset",
             status="running",
+            attempts=1,
             started_at=datetime.now(UTC),
         )
         db.add_all([stale, fresh])
         await db.commit()
 
-    assert await runner(sessions, {}, FakeChannel())[0].fail_stale() == 1
-    assert (await job_row(sessions, stale.id)).status == "failed"
+    assert await runner(sessions, {}, FakeChannel())[0].recover_stale() == 1
+    assert (await job_row(sessions, stale.id)).status == "queued"
     assert (await job_row(sessions, fresh.id)).status == "running"
 
 
@@ -395,6 +501,43 @@ async def test_generate_brand_saves_a_version_and_raises_the_summary_event(
     assert events.events == [(PHONE, BrandSummaryReady("Katei", "• *Cómo hablamos:* cálidos"))]
 
 
+async def test_concurrent_brand_generations_save_distinct_versions(
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.jobs.brand as brand_job
+
+    business = await add_business(sessions)
+    both_generated = asyncio.Event()
+    generation_count = 0
+
+    async def coordinated_generation(model: Any, inputs: Any) -> Any:
+        nonlocal generation_count
+        generation_count += 1
+        if generation_count == 2:
+            both_generated.set()
+        await asyncio.wait_for(both_generated.wait(), timeout=5)
+        return brand_brain()
+
+    monkeypatch.setattr(
+        brand_job, "write_brand_brain", AsyncMock(side_effect=coordinated_generation)
+    )
+
+    first, second = await asyncio.gather(
+        generate_brand(context(sessions, business, SequenceModel([])), {}),
+        generate_brand(context(sessions, business, SequenceModel([])), {}),
+    )
+
+    assert {first["version"], second["version"]} == {1, 2}
+
+    async with sessions() as db:
+        versions = (
+            await db.scalars(select(BrandBrainVersion.version).order_by(BrandBrainVersion.version))
+        ).all()
+
+    assert versions == [1, 2]
+
+
 async def test_the_summary_reaches_the_owner_and_the_history_through_fixed_replies(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -438,7 +581,7 @@ class FailsOnceHistory(DbHistory):
         return await super().get(sender)
 
 
-async def test_a_summary_that_fails_before_the_send_fails_the_job_and_offers_a_retry(
+async def test_a_summary_that_fails_before_the_send_waits_for_the_next_message(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     business, channel = await add_business(sessions), FakeChannel()
@@ -449,6 +592,7 @@ async def test_a_summary_that_fails_before_the_send_fails_the_job_and_offers_a_r
             renderer=MockRenderer(),
             publisher=MockPublisher(delay_s=0),
             images=PublicImages(),
+            videos=PublicVideos(),
             background=BackgroundWork(),
             public_backend_url="https://backend.test",
             account_id=MOCK_ACCOUNT_ID,
@@ -471,12 +615,13 @@ async def test_a_summary_that_fails_before_the_send_fails_the_job_and_offers_a_r
     await jobs.run_due()
     await background.join()
 
-    assert (await job_row(sessions, job_id)).status == "failed"
-    # The Owner never got the summary, and is told with the retry.
-    assert channel.buttons == [(PHONE, messages_es.JOB_FAILED, [f"retry:{job_id}"])]
+    # The brand is written: the summary waits for the Owner's next message (#204), no Reintentar.
+    assert (await job_row(sessions, job_id)).status == "succeeded"
+    assert channel.buttons == []
+    assert await summary_sent_at(sessions) is None
 
 
-async def test_a_summary_that_cant_be_delivered_fails_the_job_and_offers_a_retry(
+async def test_a_summary_that_cant_be_delivered_waits_for_the_next_message(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     business, channel = await add_business(sessions), FailsOnceChannel()
@@ -488,12 +633,16 @@ async def test_a_summary_that_cant_be_delivered_fails_the_job_and_offers_a_retry
     await jobs.run_due()
     await background.join()
 
-    assert (await job_row(sessions, job_id)).status == "failed"
-    assert channel.buttons == [(PHONE, messages_es.JOB_FAILED, [f"retry:{job_id}"])]
+    assert (await job_row(sessions, job_id)).status == "succeeded"
+    assert channel.buttons == []
+    assert await summary_sent_at(sessions) is None
     # The summary never reached the Owner, so the history has no note about it.
-    assert await DbHistory(sessions).get(PHONE) == [
-        user_step(JobFailed(job_id, "generate_brand").note())
-    ]
+    assert await DbHistory(sessions).get(PHONE) == []
+
+
+async def summary_sent_at(sessions: async_sessionmaker[AsyncSession]) -> datetime | None:
+    async with sessions() as db:
+        return await db.scalar(select(BrandBrainVersion.summary_sent_at))
 
 
 async def test_a_correction_makes_a_new_version_from_the_previous_one(
@@ -564,9 +713,13 @@ async def test_a_failed_revision_puts_an_active_business_back(
 ) -> None:
     business = await add_business(sessions, state="active")
     await BrandFlow(sessions).revise(PHONE, "más formales")
+    # The model has no answer: the Strategist fails.
+    jobs, background = runner(
+        sessions, {"generate_brand": generate_brand}, FakeChannel(), SequenceModel([])
+    )
 
-    with pytest.raises(IndexError):  # the model has no answer: the Strategist fails
-        await generate_brand(context(sessions, business, SequenceModel([])), {"correction": "x"})
+    await jobs.run_due()
+    await background.join()
 
     async with sessions() as db:
         restored = await db.get_one(Business, business.id)
@@ -577,9 +730,13 @@ async def test_a_failed_first_brand_stays_generating(
     sessions: async_sessionmaker[AsyncSession],
 ) -> None:
     business = await add_business(sessions)
+    await queue(sessions, "generate_brand", business)
+    jobs, background = runner(
+        sessions, {"generate_brand": generate_brand}, FakeChannel(), SequenceModel([])
+    )
 
-    with pytest.raises(IndexError):
-        await generate_brand(context(sessions, business, SequenceModel([])), {})
+    await jobs.run_due()
+    await background.join()
 
     async with sessions() as db:
         assert (await db.get_one(Business, business.id)).onboarding_state == "generating_brand"

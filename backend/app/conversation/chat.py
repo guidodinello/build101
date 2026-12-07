@@ -5,9 +5,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.channels.base import ChannelPort, InboundMessage
 from app.channels.inbound import mark_read, mask
 from app.copy import messages_es
+from app.llm.ledger import scoped
 
 from .button_router import ButtonRouter
 from .events import (
+    AudioTooLong,
     AudioUnclear,
     Event,
     PhotosReceived,
@@ -39,7 +41,22 @@ class ChatHandler:
         self._history = history
 
     async def handle(self, message: InboundMessage, channel: ChannelPort) -> None:
+        # The model calls of this message, and of the work it starts, are the sender's (#205)
+        with scoped(sender=message.sender):
+            await self._handle(message, channel)
+
+    async def _handle(self, message: InboundMessage, channel: ChannelPort) -> None:
         match message.kind:
+            case "reaction":
+                await mark_read(message.message_id, channel, typing=False)
+                async with self._history.lock(message.sender):
+                    await self._turns.reaction(
+                        message.sender,
+                        message.reaction_emoji,
+                        message.reaction_message_id,
+                        channel,
+                    )
+                return
             case "album":
                 return
             case "image" if message.media:
@@ -54,7 +71,8 @@ class ChatHandler:
                 logger.warning("database failed for %s", mask(message.sender), exc_info=True)
                 reply = messages_es.REPLY_FAILED
             if reply is not None:
-                await channel.send_text(message.sender, reply)
+                sent_id = await channel.send_text(message.sender, reply)
+                self._turns.note_sent(message.sender, sent_id)
 
     async def _answer(
         self, message: InboundMessage, photos: list[Photo], channel: ChannelPort
@@ -70,20 +88,21 @@ class ChatHandler:
                     words=message.text,
                     attached=bool(photos),
                 )
-            case "audio" if message.audio and message.audio.provider_transcript:
-                # ADR 0021: a voice note is handled as its transcript. The Gemini fallback
-                # transcriber (TranscriberPort) isn't built yet, so no transcript = unclear.
-                transcript = f"[audio] {message.audio.provider_transcript}"
+            case "audio" if message.audio and message.audio.transcript:
+                # ADR 0021: a voice note is handled as its transcript, Kapso's or ours.
+                transcript = f"[audio] {message.audio.transcript}"
                 return await self._turns.owner_turn(
                     message.sender,
                     message.message_id,
                     request(photos, transcript),
                     channel,
-                    words=message.audio.provider_transcript,
+                    words=message.audio.transcript,
                     attached=bool(photos),
                 )
+            case "audio" if message.audio and message.audio.too_long:
+                event: Event = AudioTooLong()
             case "audio":
-                event: Event = AudioUnclear()
+                event = AudioUnclear()
             case "button" if message.button:
                 tapped = await self._buttons.handle(
                     message.sender, message.button.id, channel, self._turns.notify
@@ -115,7 +134,8 @@ class ChatHandler:
                     words=captions,
                     attached=True,
                 )
-                await channel.send_text(sender, reply)
+                sent_id = await channel.send_text(sender, reply)
+                self._turns.note_sent(sender, sent_id)
             else:
                 event = PhotosReceived(tuple(photo.id for photo in photos))
                 await self._turns.event_turn(sender, event, channel, last_message_id)

@@ -20,7 +20,7 @@ from app.conversation.notes import InMemoryNotes
 from app.conversation.photos import InMemoryPhotos
 from app.knowledge.base import BusinessKnowledge, CatalogItem
 from app.llm.client import GeminiChat
-from app.media.public import PublicImages
+from app.media.public import PublicImages, PublicVideos
 from app.posts.lifecycle import PostLifecycle
 from app.posts.store import Post, PostImage
 from app.publishing.mock import MOCK_ACCOUNT_ID, MockPublisher
@@ -41,6 +41,9 @@ class FixedKnowledge:
 
     async def of(self, sender: str) -> BusinessKnowledge:
         return BusinessKnowledge(brand=self.brand, catalog=self.catalog)
+
+    async def products(self, sender: str, asset_ids: list[uuid.UUID]) -> list[CatalogItem]:
+        return []
 
 
 @dataclass
@@ -93,6 +96,7 @@ def rig(compactor_budget: tuple[int, int] | None = None) -> Rig:
             renderer=MockRenderer(),
             publisher=MockPublisher(delay_s=0),
             images=PublicImages(),
+            videos=PublicVideos(),
             background=background,
             public_backend_url="https://backend.test",
             account_id=MOCK_ACCOUNT_ID,

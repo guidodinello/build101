@@ -11,7 +11,7 @@ FastAPI. JSON in and out, `snake_case` fields. Errors use `{"error": {"code": ".
 | Web app (owner) | Magic-link token in the path: `/api/o/{token}/...`. Server hashes it, looks up `magic_links`, checks expiry → `business_id` |
 | Dev tools | Header `X-Dev-Token: $DEV_TOKEN`, only if `ENABLE_DEV_ENDPOINTS=true` and `ENV` is not `prod` (404 otherwise) |
 
-CORS: allow every origin in `FRONTEND_ORIGINS` (comma-separated: Vercel URL + `http://localhost:3000`).
+CORS: allow every origin in `FRONTEND_ORIGINS` (comma-separated). Production lists only the Vercel URL, since `ENV=prod` refuses to start on a localhost origin; `http://localhost:3000` is for local runs.
 
 ## Endpoints
 
@@ -19,14 +19,15 @@ CORS: allow every origin in `FRONTEND_ORIGINS` (comma-separated: Vercel URL + `h
 
 | Method | Path | Response |
 |---|---|---|
-| GET | `/health` | `{"ok": true, "version": "<git sha>"}` |
+| GET | `/health` | `200 {"status": "ok"}` whenever the process is up; it checks nothing else |
+| GET | `/ready` | `200` only when every check passes, else `503`; same body either way: `{"status": "ok" \| "fail", "checks": {"database": "ok" \| "fail", "job_runner": "ok" \| "fail", "publisher": "ok" \| "fail"}, "commit": "<git sha>" \| null}`. `database`: a `select 1` answers within 5 s; its answer, pass or fail, is reused for 5 s and shared with the calls that arrive while it runs, so callers can't tie up the app's database connections. `job_runner`: the job runner is on and its poller last polled for jobs less than 30 s ago. `publisher`: `PUBLISHER` is not `mock`. `commit` is Railway's `RAILWAY_GIT_COMMIT_SHA` (`null` locally and after a `railway up`). It shows check names and the commit only: no setting, hostname or error text. Railway's deploy healthcheck ([backend/README.md](../../backend/README.md#service-settings)) |
 
 ### WhatsApp webhook
 
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/webhooks/whatsapp` | Plan B (Meta direct) only. Verification: if `hub.mode == "subscribe"` and `hub.verify_token == META_VERIFY_TOKEN`, return `hub.challenge` as plain text, else 403. Whether Kapso needs a verification handshake is part of the first-hour test |
-| POST | `/webhooks/whatsapp` | Bodies over 256 KiB get `413` (checked from `Content-Length`, and while reading when it is missing), before the signature check. Then verify signature → drop a message whose `timestamp` is more than 1 hour old (`200 {"status": "stale"}`: the HMAC covers the body only, so a captured body stays valid forever) → dedupe → enqueue handling as a background task, behind a per-sender limit (a token bucket, burst 30, 10 a minute; an album announcement costs no turn and doesn't end a throttled stretch, but has a small bucket of its own, burst 5 and 2 a minute, over which it is dropped silently). A turn over the limit never reaches the chat handler or the LLM: the Owner gets one short "Me llegaron muchos mensajes juntos" reply per throttled stretch → return `200` immediately; a failure inside the background handler is logged with the message id and kind, and is not retried by Kapso (durable retry belongs to the job runner, T16). Only `X-Webhook-Event: whatsapp.message.received` is handled; other events (and payloads that don't parse) get `200` and are ignored, so Kapso doesn't retry. Dedupe key: `message.id` (the `wamid`), or `X-Idempotency-Key` when the id is missing. With the database the key is a row in `inbound_deliveries` (kept 48 h, pruned by a background task so the request does no DELETE), so it survives a restart; without it, a 10k-entry in-memory LRU. A message with no `timestamp` is processed, dedupe still applies. Payload shapes in [integrations.md](integrations.md#whatsapp) |
+| POST | `/webhooks/whatsapp` | Bodies over 256 KiB get `413` (checked from `Content-Length`, and while reading when it is missing), before the signature check. Then verify signature → drop a message whose `timestamp` is more than 1 hour old (`200 {"status": "stale"}`: the HMAC covers the body only, so a captured body stays valid forever) → dedupe → enqueue handling as a background task, behind a per-sender limit (a token bucket, burst 30, 10 a minute; an album announcement costs no turn and doesn't end a throttled stretch, but has a small bucket of its own, burst 5 and 2 a minute, over which it is dropped silently). A turn over the limit never reaches the chat handler or the LLM: the Owner gets one short "Me llegaron muchos mensajes juntos" reply per throttled stretch. A photo costs no turn either and doesn't end a throttled stretch: photos have a bucket of their own, burst 60 and 20 a minute, so a large album arrives whole. A photo over it is dropped and logged at WARNING with its message and media ids, and 5 s after the last dropped photo the Owner is told exactly how many did not arrive ("No me llegaron N fotos…") → return `200` immediately; a failure inside the background handler is logged with the message id and kind, and is not retried by Kapso (durable retry belongs to the job runner, T16). Only `X-Webhook-Event: whatsapp.message.received` is handled; `whatsapp.message.failed` (a message we sent that WhatsApp couldn't deliver) is logged at WARNING with its WhatsApp error codes and gets `200 {"status": "logged"}` ([#204](https://github.com/guidodinello/build101/issues/204)); other events (and payloads that don't parse) get `200` and are ignored, so Kapso doesn't retry. Dedupe key: `message.id` (the `wamid`), or `X-Idempotency-Key` when the id is missing. With the database the key is a row in `inbound_deliveries` (kept 48 h, pruned by a background task so the request does no DELETE), so it survives a restart; without it, a 10k-entry in-memory LRU. A message with no `timestamp` is processed, dedupe still applies. Payload shapes in [integrations.md](integrations.md#whatsapp) |
 
 ### Zernio webhook
 
@@ -48,21 +49,21 @@ All under `/api/o/{token}`. The token is the onboarding magic link. The Instagra
 | POST | `/api/o/{token}/assets/{asset_id}/complete` | — | `Asset` (logo includes `palette`) |
 | DELETE | `/api/o/{token}/assets/{asset_id}` | — | `204`: archives the asset (the ✕ on a wizard thumbnail) and deletes its files from Storage (the original, the JPEG made from a HEIC, and the agents' copy); a Storage failure is logged and doesn't change the `204` |
 | PUT | `/api/o/{token}/preferences` | `Questionnaire` (below) | `OnboardingState` |
-| POST | `/api/o/{token}/instagram/connect` | `{}` | `{"auth_url": "..."}`: the backend's own start hop, `{PUBLIC_BACKEND_URL}/api/o/{token}/instagram/start?ticket=...`, which the wizard navigates to (`window.location.assign`). The ticket is signed, bound to the link and valid 2 minutes. `409 onboarding_completed` after `/complete` |
-| GET | `/api/o/{token}/instagram/start` | `ticket` | `303` to Instagram's authorize URL for our Meta app (scope `instagram_business_basic`, `redirect_uri = {PUBLIC_BACKEND_URL}/oauth/instagram/callback`), with a random `state` (a nonce: no magic-link token in it) and a `Set-Cookie: ig_oauth=...` (HttpOnly, SameSite=Lax, `Secure` on https, `Path=/oauth/instagram`, 15 minutes) that binds the callback to this browser. With `INSTAGRAM=mock` the redirect points straight at the callback with a fake code. A forged, foreign or expired ticket is `400 invalid_state`; `409 onboarding_completed` after `/complete`. Why a hop: a cookie set by the wizard's cross-site `fetch` to `/connect` is dropped by Safari and iOS, while a top-level navigation sets a first-party cookie that Instagram's redirect back carries |
-| POST | `/api/o/{token}/complete` | — | `202 {"status": "generating_brand"}`. Validates required fields (name, category, 1–5 products, at least 3 ready photos counting the ones imported from Instagram, at most 15 uploaded from the web; logo optional but recommended), sets state, enqueues `generate_brand`, sends `brand_generating` on WhatsApp. Calling it again after it succeeded returns `202` and does nothing |
+| POST | `/api/o/{token}/instagram/connect` | `{}` | `{"auth_url": "..."}`: the backend's own start hop, `{PUBLIC_BACKEND_URL}/api/o/{token}/instagram/start?ticket=...`, which the wizard navigates to (`window.location.assign`). The ticket is signed, bound to the link and valid 2 minutes. `409 onboarding_completed` after `/complete`; `403 instagram_not_allowed` for a Business not allowed to connect (see below), with no `auth_url` |
+| GET | `/api/o/{token}/instagram/start` | `ticket` | `303` to Instagram's authorize URL for our Meta app (scope `instagram_business_basic`, `redirect_uri = {PUBLIC_BACKEND_URL}/oauth/instagram/callback`), with a random `state` (a nonce: no magic-link token in it) and a `Set-Cookie: ig_oauth=...` (HttpOnly, SameSite=Lax, `Secure` on https, `Path=/oauth/instagram`, 15 minutes) that binds the callback to this browser. With `INSTAGRAM=mock` the redirect points straight at the callback with a fake code. A forged, foreign or expired ticket answers `400` with a short HTML page in Spanish ("Se venció la conexión con Instagram") and a "Volver a WhatsApp" button, not JSON, since the Owner's browser navigates here; `409 onboarding_completed` after `/complete`; `403 instagram_not_allowed` for a Business not allowed to connect. Why a hop: a cookie set by the wizard's cross-site `fetch` to `/connect` is dropped by Safari and iOS, while a top-level navigation sets a first-party cookie that Instagram's redirect back carries |
+| POST | `/api/o/{token}/complete` | — | `202 {"status": "generating_brand"}`. Validates required fields (name, category, 1–5 products, at least 3 ready photos counting the ones imported from Instagram, at most 15 uploaded from the web; logo optional but recommended), sets state, enqueues `generate_brand`, sends `brand_generating` on WhatsApp. Calling it again after it succeeded returns `202` and does nothing. A Business whose number isn't on the pilot list is `403 not_in_pilot` (see link errors below), checked before the fields: nothing is saved, enqueued or sent, and the wizard shows the message with no retry |
 
 The Instagram callback is not under `/api/o/{token}`: Meta redirects the browser to one fixed URL, registered in the app.
 
 | Method | Path | Query | Response |
 |---|---|---|---|
-| GET | `/oauth/instagram/callback` | `code`, `state`, or `error` when the Owner refused | `303` to `{FRONTEND_URL}/o/{token}?step=instagram&connected=1` after exchanging the code for a long-lived token, upserting `social_accounts` (`provider = 'meta'`, `status = 'connected'`, `handle`), filling `businesses.instagram_handle` if empty and enqueuing `import_instagram`. `connected=0` when the Owner refused or Meta failed. The callback requires the `ig_oauth` cookie: it takes the magic-link token from it (signed with the app secret, never from `state`) and its nonce must equal `state`. A missing, forged, expired or foreign cookie, or a `state` that doesn't match it, is `400 invalid_state`; the cookie is cleared on every outcome of the callback, errors included. The link's own errors (`404`, `410`) as below. When the link's onboarding is already completed it changes nothing (no account, no import) and redirects to `{FRONTEND_URL}/o/{token}`, which shows the done screen |
+| GET | `/oauth/instagram/callback` | `code`, `state`, or `error` when the Owner refused | `303` to `{FRONTEND_URL}/o/{token}?step=instagram&connected=1` after exchanging the code for a long-lived token, upserting `social_accounts` (`provider = 'meta'`, `status = 'connected'`, `handle`), filling `businesses.instagram_handle` if empty and enqueuing `import_instagram`. `connected=0&reason=denied` when the Owner refused (`error`), `connected=0&reason=unreadable` when there is no code or the code exchange or profile read failed (most likely a personal account or a tester invite not accepted); the wizard shows copy for each. The callback requires the `ig_oauth` cookie: it takes the magic-link token from it (signed with the app secret, never from `state`) and its nonce must equal `state`. A missing, forged, expired or foreign cookie (the connect took over 15 minutes or came back in another browser), or a `state` that doesn't match it, answers `400` with the same HTML page as an expired `start` ticket, never JSON; the cookie is cleared on every outcome of the callback, errors included. The link's own errors (`404`, `410`) and `403 not_in_pilot` as below, before the code is exchanged: no account, no import. When the link's onboarding is already completed, or the Business is no longer allowed to connect, it changes nothing (no account, no import) and redirects to `{FRONTEND_URL}/o/{token}`, which shows the done screen or resumes past the Instagram step |
 
-The wizard's `assets` list the Owner's uploads (`source = 'web'`) and the photos imported from Instagram (`source = 'instagram'`, photos only). Imported photos show in the wizard's photo step, where the Owner can drop any of them (`DELETE …/assets/{id}`), and count toward the minimum of 3; the cap of 15 applies to web uploads only. `instagram` in `OnboardingState` is the Business's latest `social_accounts` row for Instagram (`not_connected` when there is none).
+The wizard's `assets` list the Owner's uploads (`source = 'web'`) and the photos imported from Instagram (`source = 'instagram'`, photos only). Imported photos show in the wizard's photo step, where the Owner can drop any of them (`DELETE …/assets/{id}`), and count toward the minimum of 3; the cap of 15 applies to web uploads only. `instagram` in `OnboardingState` is the Business's latest `social_accounts` row for Instagram (`not_connected` when there is none); its `available` is `false` when the backend runs with `INSTAGRAM=off` or, with `INSTAGRAM=meta`, when the Owner's number isn't in `INSTAGRAM_CONNECT_SENDERS` (`*` allows everyone; `mock` allows everyone; [#199](https://github.com/guidodinello/build101/issues/199)), and the wizard then skips the Instagram step (the business step leads to products).
 
 Rate limit: every `/api/o/{token}/...` route (the Instagram `connect` and `start` hop included) allows a burst of 120 calls per token and refills 120 a minute, keyed on the token's hash and counted before the token is looked up; past it the route answers `429 rate_limited` (no `Retry-After`). The wizard's worst minute (a poll every 3 s while photos are analyzed, two calls per photo) is about 55 calls. The limits are in-process, per the single instance ([ADR 0005](../decisions/0005-single-instance-in-process-jobs.md)), and bounded: past 10,000 tracked keys the least recently used bucket is forgotten.
 
-Link errors: an unknown token is `404 link_not_found`, an expired one `410 link_expired`, and every write after `/complete` succeeded is `409 onboarding_completed`, through any onboarding link of the Business, including ones never used (`GET` still works and shows `completed: true`). A body that doesn't validate is `422 invalid_request` with `details` (a list of `{type, loc, msg}`, never the submitted value; the request lists have a hard ceiling of 20 items, above the 5-product and 5-photo caps the route answers with their own codes); a Supabase Storage failure is `502 storage_unavailable`.
+Link errors: an unknown token is `404 link_not_found`, an expired one `410 link_expired`, and every write after `/complete` succeeded is `409 onboarding_completed`, through any onboarding link of the Business, including ones never used (`GET` still works and shows `completed: true`). With `INSTAGRAM=off` the Instagram `connect`, `start` hop and callback answer `404 instagram_unavailable` before anything else ("Por ahora no podemos conectar tu Instagram. Seguí con el formulario."): nothing calls Meta and no account or import is made. Every write of a Business whose number isn't on the pilot list (#186; a link sent before it left the list), the Instagram `connect`, `start` hop and callback included, is `403 not_in_pilot` before anything is saved, so no upload is analysed and no import starts. A body that doesn't validate is `422 invalid_request` with `details` (a list of `{type, loc, msg}`, never the submitted value; the request lists have a hard ceiling of 20 items, above the 5-product and 5-photo caps the route answers with their own codes); a Supabase Storage failure is `502 storage_unavailable`.
 
 ```ts
 type OnboardingState = {
@@ -73,7 +74,8 @@ type OnboardingState = {
   brand: { three_words: string[]; colors: string[] };
   assets: Asset[];
   preferences: Questionnaire | null;
-  instagram: { status: "not_connected" | "pending" | "connected" | "error"; handle: string | null };
+  instagram: { status: "not_connected" | "pending" | "connected" | "error"; handle: string | null;
+               available: boolean };  // false with INSTAGRAM=off or a Business not allowed to connect: no Instagram step
   completed: boolean;               // magic_links.completed_at != null
   whatsapp_url: string;             // https://wa.me/<bot number>
 };
@@ -109,7 +111,7 @@ type Questionnaire = {
   posts_per_week: 2 | 3 | 5 | null;      // not asked by the wizard (no scheduler yet, T30); 3 when null
   emoji_policy: "many" | "few" | "none" | null;
   avoid: string | null;
-  current_offer: string | null;
+  current_offer: string | null;     // the backend also stores the date it was given (not returned)
 };
 ```
 
@@ -119,8 +121,8 @@ The wizard (`/api/o/{token}`, Must, photos and logo only) and the dashboard (`/a
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| POST | `/api/{o\|b}/{token}/uploads` | `UploadRequest` | `UploadTicket`. Validates type and size, creates a `brand_assets` row with `status = 'uploading'`, returns a signed upload URL for `assets/{business_id}/{asset_id}.{ext}` |
-| POST | `/api/{o\|b}/{token}/assets/{asset_id}/complete` | — | `Asset`. Only assets uploaded through `/uploads` (the web form) can be completed; any other asset (imported from Instagram, kept from a WhatsApp chat) is `404 asset_not_found`, like an unknown or archived one. Checks the object exists in Storage (else `409 upload_missing`), sets `status = 'ready'` and `size_bytes`, converts HEIC to JPEG (`pillow-heif`), writes the copy the agents read (`{asset_id}-llm.jpg`, ≤ 1536 px), runs logo palette extraction synchronously, enqueues `analyze_asset` for photos and videos. A file that isn't an image, or is over the limit once uploaded, is `422 unsupported_file` and the asset `failed`; the object is read as a stream and dropped as soon as it passes the limit, so it is never held whole in memory. An image over 25 megapixels is `422 image_too_large` (also `failed`). A retry on an asset that already `failed` answers `422 upload_failed` ("No pudimos usar ese archivo. Subí uno nuevo.") without reading it again, whatever made it fail, so the Owner uploads a new file |
+| POST | `/api/{o\|b}/{token}/uploads` | `UploadRequest` | `UploadTicket`. Validates type and size, creates a `brand_assets` row with `status = 'uploading'`, returns a signed upload URL for `assets/{business_id}/{asset_id}.{ext}`. The URL is signed before the Business is locked, so parallel uploads don't queue behind Storage; the caps are checked and the row is added under the lock |
+| POST | `/api/{o\|b}/{token}/assets/{asset_id}/complete` | — | `Asset`. Only assets uploaded through `/uploads` (the web form) can be completed; any other asset (imported from Instagram, kept from a WhatsApp chat) is `404 asset_not_found`, like an unknown or archived one. Checks the object exists in Storage (else `409 upload_missing`), sets `status = 'ready'` and `size_bytes`, converts HEIC to JPEG (`pillow-heif`), writes the copy the agents read (`{asset_id}-llm.jpg`, ≤ 1536 px), runs logo palette extraction synchronously, enqueues `analyze_asset` for photos and videos. A file that isn't an image, or is over the limit once uploaded, is `422 unsupported_file` and the asset `failed`; the object is read as a stream and dropped as soon as it passes the limit, so it is never held whole in memory. An image over 25 megapixels is `422 image_too_large` (also `failed`). A retry on an asset that already `failed` answers `422 upload_failed` ("No pudimos usar ese archivo. Subí uno nuevo.") without reading it again, whatever made it fail, so the Owner uploads a new file. No database transaction or row lock is held across the download, the decode or the uploads ([#161](https://github.com/guidodinello/build101/issues/161)): a second `/complete` of the same asset waits in process (one instance, [ADR 0005](../decisions/0005-single-instance-in-process-jobs.md)) and then finds it `ready`, and a photo removed while it was read stays removed, its files deleted (`404 asset_not_found`) |
 
 1. `POST .../uploads` → `UploadTicket`.
 2. The browser uploads to `upload_url`: a single `PUT` when `resumable = false`, or TUS with `x-signature: upload_token` when `resumable = true`. Photos and logos (≤ 10 MB) are always `resumable = false`; TUS is only for videos (Could).
@@ -244,7 +246,9 @@ class InboundAudio(BaseModel):         # InboundMessage kind "audio" (voice note
     media_id: str
     mime_type: str                     # audio/ogg; codecs=opus
     byte_size: int | None
-    provider_transcript: str | None    # Kapso's message.kapso.transcript.text; None if empty or on plan B
+    transcript: str | None             # Kapso's message.kapso.transcript.text or, without it, the
+                                       # fallback transcriber's (VoiceNotes); None if neither has words
+    too_long: bool                     # over MAX_AUDIO_MB with no Kapso transcript: never transcribed
 
 class InboundMessage(BaseModel):       # app/channels/base.py; one per webhook delivery
     kind: Literal["text", "button", "image", "audio", "other"]
@@ -267,14 +271,19 @@ class DedupeStore(Protocol):
 class InboundHandler(Protocol):
     async def handle(self, message: InboundMessage, channel: ChannelPort) -> None: ...
 
-# app/transcription/base.py  (ADR 0021; TRANSCRIBE_FALLBACK = gemini | none | mock)
-class Transcript(BaseModel):
-    text: str                          # empty when there is no speech
-    source: Literal["kapso", "gemini", "mock"]
-    usage: dict                        # provider usage, logged to agent_runs (agent = "transcribe")
+# app/transcription/base.py  (ADR 0021; TRANSCRIBE_FALLBACK = gemini | none | mock; none builds no
+# transcriber). Used by app/conversation/voice_notes.py:VoiceNotes, the InboundHandler in front of
+# the onboarding gate and the chat.
+@dataclass(frozen=True, slots=True)
+class Vocabulary:                      # sent as data, so names are spelled right
+    business_name: str | None
+    products: tuple[str, ...]          # the Catalog's Product names, up to 100
 
 class TranscriberPort(Protocol):
-    async def transcribe(self, audio: bytes, mime: str) -> Transcript: ...
+    # the verbatim transcript, empty when nothing is said; raises TranscriptionError on failure.
+    # GeminiTranscriber logs bytes, audio seconds, latency and an estimated cost; agent_runs
+    # (agent = "transcribe") once that table is written
+    async def transcribe(self, audio: bytes, mime_type: str, vocabulary: Vocabulary) -> str: ...
 
 # app/publishing/base.py
 class PublishResult(BaseModel):
