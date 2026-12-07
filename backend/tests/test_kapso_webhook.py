@@ -34,6 +34,22 @@ def test_button_reply_keeps_our_button_id() -> None:
     assert message.text is None
 
 
+def test_reaction_carries_emoji_and_target_message_id() -> None:
+    payload = body("text")
+    payload["message"] = {
+        "id": "wamid.REACTION",
+        "from": "59899000001",
+        "type": "reaction",
+        "reaction": {"message_id": "wamid.TARGET", "emoji": "👍"},
+    }
+
+    message = parse_message(payload)
+
+    assert message.kind == "reaction"
+    assert message.reaction_emoji == "👍"
+    assert message.reaction_message_id == "wamid.TARGET"
+
+
 def test_image_carries_caption_from_kapso_and_media_url() -> None:
     message = parse_message(body("image"))
 
@@ -156,3 +172,27 @@ def test_a_block_that_does_not_belong_to_the_kind_is_never_validated() -> None:
     payload["message"]["interactive"] = {"button_reply": {"id": 1}}
 
     assert parse_message(payload).kind == "text"
+
+
+@pytest.mark.parametrize("byte_size", [True, False, 12.7])
+def test_a_bool_or_fractional_byte_size_degrades_to_absent(byte_size: object) -> None:
+    payload = body("audio")
+    payload["message"]["kapso"]["media_data"] = {"byte_size": byte_size}
+
+    message = parse_message(payload)
+
+    assert message.audio is not None
+    assert message.audio.byte_size is None
+
+
+@pytest.mark.parametrize(
+    ("timestamp", "expected"),
+    [("1792270000", 1792270000), (1792270000.0, 1792270000), (1792270000.123, 1792270000)],
+)
+def test_a_whole_timestamp_is_read_as_a_string_or_a_number(
+    timestamp: object, expected: int
+) -> None:
+    payload = body("text")
+    payload["message"]["timestamp"] = timestamp
+
+    assert parse_message(payload).timestamp == expected
