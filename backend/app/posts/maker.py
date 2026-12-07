@@ -21,7 +21,7 @@ from app.conversation.outbound import WHATSAPP_CAPTION_MAX
 from app.conversation.photos import InMemoryPhotos, Photo, local_now
 from app.copy import messages_es
 from app.imagegen.base import ImageGenError, ImageGenPort
-from app.knowledge.base import BusinessKnowledge, Knowledge
+from app.knowledge.base import BusinessKnowledge, CatalogItem, Knowledge
 from app.llm.client import LLMError
 from app.llm.ledger import scoped
 from app.media.images import UnreadableImage, add_logo, decode, to_post_image
@@ -239,6 +239,7 @@ class PostMaker:
                 async with deadline:
                     with timed(steps, "knowledge"):
                         known = await self._known(sender)
+                        products = await self._products(sender, photos)
                     post = await self._render(
                         args,
                         photos,
@@ -249,6 +250,7 @@ class PostMaker:
                         known.trend_notes,
                         [item.price for item in known.catalog if item.price],
                         steps,
+                        products,
                     )
             except TimeoutError as exc:
                 if deadline.expired():
@@ -321,6 +323,14 @@ class PostMaker:
             return BusinessKnowledge()
         return await self._knowledge.of(sender)
 
+    async def _products(self, sender: str, photos: list[Photo]) -> list[CatalogItem]:
+        """The Catalog Products in the post's photos; a photo not stored as a Brand asset yet
+        has none."""
+        asset_ids = [photo.asset_id for photo in photos if photo.asset_id is not None]
+        if self._knowledge is None or not asset_ids:
+            return []
+        return await self._knowledge.products(sender, asset_ids)
+
     async def _render(
         self,
         args: CreatePostArgs,
@@ -332,6 +342,7 @@ class PostMaker:
         trend_notes: str | None = None,
         prices: list[str] | None = None,
         steps: dict[str, float] | None = None,
+        products: list[CatalogItem] | None = None,
     ) -> RenderedPost:
         """The post's images in order (one per photo, unless a design asks for a slide count).
 
@@ -344,7 +355,7 @@ class PostMaker:
         if remake is not None and remake.images is not None:
             with timed(steps, "copy"):
                 copy = await self._drafter.recaption(
-                    references, remake.previous, brand, notes, prices
+                    references, remake.previous, brand, notes, prices, products
                 )
             return RenderedPost(
                 remake.images,
@@ -355,7 +366,7 @@ class PostMaker:
         if args.style == "photos":
             with timed(steps, "copy"):
                 copy = await self._drafter.copy(
-                    args.brief, references, brand, notes, previous, trend_notes, prices
+                    args.brief, references, brand, notes, previous, trend_notes, prices, products
                 )
             images = [await decode(to_post_image, data) for data in references]
             return RenderedPost(
@@ -374,6 +385,7 @@ class PostMaker:
                 previous,
                 trend_notes,
                 prices,
+                products,
             )
         style_prompt = brief.style_prompt
         one_per_photo = len(photos) == count
