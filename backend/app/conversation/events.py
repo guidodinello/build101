@@ -12,6 +12,8 @@ from typing import Literal
 from app.channels.base import ChannelPort
 from app.copy import messages_es
 
+VideoFailureReason = Literal["blocked", "rejected", "unavailable", "timeout", "no_video", "failed"]
+
 
 @dataclass(frozen=True, slots=True)
 class PostSent:
@@ -75,7 +77,7 @@ class VideoSent:
 @dataclass(frozen=True, slots=True)
 class VideoFailed:
     post_id: str
-    reason: str  # blocked, rejected, unavailable, timeout, no_video or failed
+    reason: VideoFailureReason
     photo_ids: tuple[str, ...]
 
     def note(self) -> str:
@@ -143,6 +145,12 @@ class PhotosReceived:
 class AudioUnclear:
     def note(self) -> str:
         return "[voice note unclear] It could not be transcribed."
+
+
+@dataclass(frozen=True, slots=True)
+class AudioTooLong:
+    def note(self) -> str:
+        return "[voice note too long] It is over the size limit, so it was not transcribed."
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,6 +336,7 @@ Event = (
     | PublishNotConnected
     | PhotosReceived
     | AudioUnclear
+    | AudioTooLong
     | UnsupportedMedia
     | PhotoUnreadable
     | PhotoTooBig
@@ -403,6 +412,8 @@ def fallback(event: Event) -> str | None:
             return messages_es.PHOTOS_KEPT if len(ids) > 1 else messages_es.PHOTO_KEPT
         case AudioUnclear():
             return messages_es.AUDIO_UNCLEAR
+        case AudioTooLong():
+            return messages_es.AUDIO_TOO_LONG
         case UnsupportedMedia():
             return messages_es.UNSUPPORTED_MEDIA
         case PhotoUnreadable():

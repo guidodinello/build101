@@ -53,7 +53,7 @@ YES_FILLER = frozenset(
 )
 YES_EMOJI = frozenset({"👍", "👌", "✅", "🙌", "💪"})
 # The question a reply ends on when it offers to publish: "¿Lo subo?", "¿Lo publico ya?"
-# (`asks_to_publish` checks it is the reply's last sentence).
+# (`publish_offer` checks it is the reply's last sentence).
 PUBLISH_QUESTION = re.compile(
     r"\b(lo|la|los|las) (subo|publico|subimos|publicamos)\b"
     r"|\b(subirlo|subirla|subirlos|subirlas|publicarlo|publicarla|publicarlos|publicarlas)\b"
@@ -86,8 +86,15 @@ def classify(text: str) -> Intent:
         return "none"
     if "?" in text or QUESTION_WORDS.intersection(words):
         return "none"
-    wants_later = TIME_WORDS.intersection(words) or CLOCK.search(plain(text))
-    return "approve_later" if wants_later and not NOW_WORDS.intersection(words) else "approve"
+    return "approve_later" if wants_later(text) else "approve"
+
+
+def wants_later(text: str) -> bool:
+    """A time for later ("mañana", "a las 8", "después") and no "ahora" or "ya"."""
+    words = normalize(text)
+    if NOW_WORDS.intersection(words):
+        return False
+    return bool(TIME_WORDS.intersection(words) or CLOCK.search(plain(text)))
 
 
 def is_yes(text: str) -> bool:
@@ -108,23 +115,27 @@ def is_yes(text: str) -> bool:
     )
 
 
-def asks_to_publish(text: str) -> bool:
-    """Whether the assistant's message ends by asking the Owner if it should publish a post.
+def publish_offer(text: str) -> Intent:
+    """What a bare "sí" to the assistant's message would mean: publish now, later, or nothing.
 
     The publish question must be the last sentence and the only question at the end: one in the
     middle of a reply, or right after another question ("¿Te gusta? ¿Lo subo?"), must not turn
-    the Owner's next "sí" into an approval.
+    the Owner's next "sí" into an approval. A question about later ("¿Te parece si lo subo
+    mañana?") offers what "subilo mañana" asks for, not a publish.
     """
     body = plain(KEYCAP.sub("", text))
     ending = TRAILING_NOISE.search(body)
     if ending is None or "?" not in ending.group():  # "¿Lo subo? 🙌" still ends on its question
-        return False
+        return "none"
     head = body[: ending.start()]
     start = max((match.end() for match in SENTENCE_END.finditer(head)), default=0)
-    if PUBLISH_QUESTION.search(head[start:]) is None:
-        return False
+    last_sentence = head[start:]
+    if PUBLISH_QUESTION.search(last_sentence) is None:
+        return "none"
     before = TRAILING_NOISE.search(head[:start])
-    return before is None or "?" not in before.group()
+    if before is not None and "?" in before.group():
+        return "none"
+    return "approve_later" if wants_later(last_sentence) else "approve"
 
 
 def ordinal(text: str, count: int) -> int | None:
@@ -149,12 +160,25 @@ class Approval:
     pending: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass(frozen=True, slots=True)
+class Offer:
+    """The post the assistant's last message asked to publish, and whether it asked about later.
+
+    `message_id`: the WhatsApp message that carried the question, once it was delivered; a yes
+    reaction approves only when it targets this message.
+    """
+
+    post_id: str
+    later: bool = False
+    message_id: str | None = None
+
+
 def decide(
     text: str,
     pending: list[Post],
     listed: list[str] | None,
     has_photos: bool,
-    offered: str | None = None,
+    offered: Offer | None = None,
     revising: frozenset[str] = frozenset(),
 ) -> tuple[Approval, list[str] | None]:
     """The Approval for one turn and the post ids the next turn may name by number.
@@ -167,7 +191,8 @@ def decide(
     así" is a post request, not an approval of an older post.
 
     `offered`: the post the assistant's last message asked to publish ("¿Lo subo?"), so a bare
-    "sí" or "dale" is an explicit answer to that question.
+    "sí" or "dale" is an explicit answer to that question. A yes to publishing it later gets the
+    answer "subilo mañana" gets.
 
     `revising`: the posts whose new version is being made. None of them can be approved, and
     while one is, "subilo" waits for it rather than guess another post was meant.
@@ -177,7 +202,9 @@ def decide(
     if listed and (number := ordinal(text, len(listed))):
         return approve_if_pending(listed[number - 1], pending, revising), None
     if offered and is_yes(text):
-        return approve_if_pending(offered, pending, revising), None
+        if offered.later:
+            return Approval(reason="scheduling_not_available"), None
+        return approve_if_pending(offered.post_id, pending, revising), None
     if revising and is_yes(text):
         return Approval(reason="revision_in_progress"), None
     match classify(text):

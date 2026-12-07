@@ -115,3 +115,17 @@ async def test_subilo_or_a_yes_during_a_revision_publishes_nothing(words: str) -
     assert old.status == "replaced"
     assert [post.id for post in chat.lifecycle.pending(SENDER)] != [POST_ID]
     assert len(chat.lifecycle.pending(SENDER)) == 1
+
+
+async def test_a_yes_to_publishing_later_gets_the_typed_form_s_answer() -> None:
+    result, status = await answer_with_a_yes("Quedó lindo. ¿Te parece si lo subo mañana?", "sí")
+
+    assert result == {"error": "scheduling_not_available"}
+    assert status == "pending_approval"
+
+
+async def test_a_yes_to_publishing_now_still_approves() -> None:
+    result, status = await answer_with_a_yes("¿Lo publico ya?", "sí")
+
+    assert "error" not in result
+    assert status != "pending_approval"
