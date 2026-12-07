@@ -297,7 +297,11 @@ def build_conversation(
             )
             handler: InboundHandler = (
                 OnboardingGate(
-                    chat.handler, sessions, settings.frontend_url, settings.assistant_name
+                    chat.handler,
+                    chat.notify,
+                    sessions,
+                    settings.frontend_url,
+                    settings.assistant_name,
                 )
                 if sessions
                 else chat.handler
