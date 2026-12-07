@@ -20,6 +20,7 @@ from app.carousel.schemas import (
     TemplateFamily,
     family_layout,
 )
+from app.knowledge.base import CatalogItem
 from app.llm.client import Content, StructuredModel, image_content, text_content
 from app.prompts import tagged
 
@@ -96,11 +97,12 @@ class PostDrafter:
         previous: PreviousPost | None = None,
         trend_notes: str | None = None,
         prices: list[str] | None = None,
+        products: list[CatalogItem] | None = None,
     ) -> PostCopy:
         request = (
             f"Write the caption for a post of {len(photos)} photo(s), posted as they are, "
             f"without a design.\n\nBrief: {brief}{revision_section(previous)}"
-            f"{trend_section(trend_notes)}"
+            f"{products_section(products)}{trend_section(trend_notes)}"
         )
         copy = await self._model.structured(
             AGENT,
@@ -109,7 +111,8 @@ class PostDrafter:
             PostCopy,
             "medium",
         )
-        return checked_copy(copy, figure_sources(brief, brand, notes, prices, previous), brand)
+        known = figure_sources(brief, brand, notes, prices, previous, products)
+        return checked_copy(copy, known, brand)
 
     async def recaption(
         self,
@@ -118,11 +121,13 @@ class PostDrafter:
         brand: BrandBrain | None = None,
         notes: list[str] | None = None,
         prices: list[str] | None = None,
+        products: list[CatalogItem] | None = None,
     ) -> PostCopy:
         """New caption and hashtags for a post whose images stay exactly as they are."""
         request = (
             "Rewrite only the caption and the hashtags of this post: its images stay exactly as "
             f"they are.\n\nBrief: {previous.brief}{revision_section(previous)}"
+            f"{products_section(products)}"
         )
         copy = await self._model.structured(
             AGENT,
@@ -131,7 +136,7 @@ class PostDrafter:
             PostCopy,
             "medium",
         )
-        known = figure_sources(previous.brief, brand, notes, prices, previous)
+        known = figure_sources(previous.brief, brand, notes, prices, previous, products)
         return checked_copy(copy, known, brand)
 
     async def design(
@@ -145,6 +150,7 @@ class PostDrafter:
         previous: PreviousPost | None = None,
         trend_notes: str | None = None,
         prices: list[str] | None = None,
+        products: list[CatalogItem] | None = None,
     ) -> tuple[CarouselCopy, CarouselBrief]:
         one_per_photo = (
             " Each slide is built from its own photo, in order."
@@ -153,7 +159,8 @@ class PostDrafter:
         )
         request = (
             f"A design of exactly {slide_count} slide(s) (4:5).{one_per_photo}\n\n"
-            f"Brief: {brief}{revision_section(previous)}{trend_section(trend_notes)}"
+            f"Brief: {brief}{revision_section(previous)}{products_section(products)}"
+            f"{trend_section(trend_notes)}"
         )
         draft = await self._designer.structured(
             AGENT,
@@ -162,7 +169,7 @@ class PostDrafter:
             CarouselDraft,
             "medium",
         )
-        known = figure_sources(brief, brand, notes, prices, previous)
+        known = figure_sources(brief, brand, notes, prices, previous, products)
         slides = [
             checked_slide(slide, known, brand) for slide in fit_slides(draft.slides, slide_count)
         ]
@@ -221,16 +228,31 @@ def system_prompt(brand: BrandBrain | None, notes: list[str] | None = None) -> s
     return prompt
 
 
+def products_section(products: list[CatalogItem] | None) -> str:
+    """The Catalog Products in the post's photos, escaped: the Owner typed them in the wizard."""
+    if not products:
+        return ""
+    items = [
+        {"name": item.name, "description": item.description, "price": item.price}
+        for item in products
+    ]
+    return f"\n\n{tagged('products', items)}"
+
+
 def figure_sources(
     brief: str,
     brand: BrandBrain | None,
     notes: list[str] | None,
     prices: list[str] | None,
     previous: PreviousPost | None,
+    products: list[CatalogItem] | None = None,
 ) -> set[Figure]:
     """The numbers a Post may state: the brief, the Brand Brain, the Owner notes, the Catalog
-    prices, and on a remake the earlier brief and the Owner's change."""
+    prices, the Catalog Products in the Post's photos (as the Owner typed them), and on a remake
+    the earlier brief and the Owner's change."""
     sources = [brief, *(notes or []), *(prices or [])]
+    for item in products or []:
+        sources += [item.name, item.description, item.price or ""]
     if brand is not None:
         # Not its numbers that are no fact a Post could state, nor the summary, which repeats
         # the onboarding promo: the Orchestrator decides when that goes in a brief.

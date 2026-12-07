@@ -40,6 +40,7 @@ from app.conversation.events import (
     PublishNotConnected,
     PublishPending,
     PublishStarted,
+    PublishUnconfirmed,
     StaleButton,
     UnsupportedMedia,
 )
@@ -900,6 +901,7 @@ EVENTS: list[Event] = [
     Published(POST_ID, PERMALINK),
     PublishPending(POST_ID),
     PublishFailed(POST_ID),
+    PublishUnconfirmed(POST_ID),
     PhotosReceived(("f1",)),
     AudioUnclear(),
     AudioTooLong(),
@@ -1055,9 +1057,11 @@ async def test_a_published_event_without_a_link_adds_nothing() -> None:
 
 FALLBACKS = [
     (PostFailed(POST_ID, "design", ("f1",), "mesa"), messages_es.JOB_FAILED),
+    (PostFailed(POST_ID, "design", ("f1",), "mesa", "deadline"), messages_es.POST_TIMED_OUT),
     (Published(POST_ID, PERMALINK), messages_es.published(PERMALINK)),
     (PublishPending(POST_ID), messages_es.PUBLISH_PENDING),
     (PublishFailed(POST_ID), messages_es.PUBLISH_FAILED),
+    (PublishUnconfirmed(POST_ID), messages_es.PUBLISH_UNCONFIRMED),
     (PhotosReceived(("f1",)), messages_es.PHOTO_KEPT),
     (PhotosReceived(("f1", "f2")), messages_es.PHOTOS_KEPT),
     (AudioUnclear(), messages_es.AUDIO_UNCLEAR),

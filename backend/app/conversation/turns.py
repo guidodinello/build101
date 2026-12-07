@@ -209,11 +209,13 @@ class Turns:
         step = user_step(note)
         past = await self._history.get(sender)
         if verbatim(event):
-            # Its text is fixed (the Owner reads it as written), so no model turn. The note goes
-            # in after the send: a message that never reached the Owner leaves no note.
+            # Its text is fixed (the Owner reads it as written), so no model turn. The note and
+            # the offer go after the send: a message that never reached the Owner leaves no note
+            # and keeps the publish question they may be answering.
             text = fallback(event)
             if text is not None:
                 await send(channel, sender, text, event)
+                self._lifecycle.note_reply(sender, text, offered_post(event))
             await self._history_extend(sender, past, [step])
             return
         if isinstance(event, PostSent | VideoSent):

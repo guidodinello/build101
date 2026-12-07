@@ -11,9 +11,10 @@ module holds only:
 - verbatim events, sent as written without a model turn (`events.verbatim`): `brand_summary`,
   `JOB_FAILED` for a failed job and `BRAND_GENERATING`;
 - text sent directly, outside the chat: Flow 1 before the web form (`welcome`, `name_ack_link`,
-  `link_reminder`, the `OnboardingGate`, an exception recorded in ADR 0026), `waitlist` to a
-  number not on the pilot list (the `PilotGate`, #186), and the sender limit's `RATE_LIMITED` and
-  `photos_not_received` (#106, #162);
+  `link_reminder`, the `photos_kept*` replies to early photos, the `OnboardingGate`, an
+  exception recorded in ADR 0026), `waitlist` to a number not on the pilot list (the
+  `PilotGate`, #186), and the sender limit's `RATE_LIMITED` and `photos_not_received` (#106,
+  #162);
 - labels, not conversation: `carousel_slide`.
 """
 
@@ -28,6 +29,7 @@ STILL_WORKING = "Un segundo, ya te respondo ⏳"
 RATE_LIMITED = "Me llegaron muchos mensajes juntos 🙈 Dame un minuto y seguimos."
 LOOKING_AT_PHOTOS = "Estoy mirando las fotos, ya te digo 👀"
 JOB_FAILED = "Uy, se me trabó algo armando esto. ¿Lo intento de nuevo?"
+POST_TIMED_OUT = "Uy, el post estaba tardando demasiado y lo frené 🙈 ¿Lo intento de nuevo?"
 # `photo_saved` without its buttons (T18) and without "la guardo para próximos posts": until
 # T02 a photo is only kept for 30 minutes.
 PHOTO_KEPT = "¡Buenísima! 📸 ¿Armo un post con esta foto?"
@@ -37,6 +39,7 @@ PHOTO_UNREADABLE = "No pude abrir la foto 🙈 ¿Me la mandás de nuevo?"
 PHOTO_TOO_LARGE = "Esa foto es demasiado grande 🙈 ¿Me mandás una más chica?"
 PUBLISH_PENDING = "Instagram lo está procesando, en un ratito aparece en tu cuenta ⏳"
 PUBLISH_FAILED = "Uy, Instagram no me dejó publicarlo 🙈 ¿Lo intento de nuevo?"
+PUBLISH_UNCONFIRMED = "Instagram no me confirmó si lo publicó 🙈 Fijate en tu cuenta si ya aparece."
 NEED_IG = "Todavía no puedo publicar en tu Instagram, falta conectarlo de nuestro lado 🙈"
 BRAND_GENERATING = "¡Gracias! Estoy estudiando tu marca, en un minuto te cuento lo que entendí ⏳"
 BRAND_FIX_PROMPT = "Contame qué cambio, con tus palabras."
@@ -79,12 +82,51 @@ BUTTON_KEEP_PHOTO = "No, guardala"
 BUTTON_KEEP_PHOTOS = "No, guardalas"
 
 
-def welcome(assistant_name: str) -> str:
+ASK_BUSINESS_NAME = "¿Cómo se llama tu negocio?"
+
+
+def _introduction(assistant_name: str) -> str:
     return (
         f"¡Hola! 👋 Soy {assistant_name}, tu agencia de marketing en WhatsApp. Te ayudo a "
         "planear, crear y publicar contenido para tus redes, y *nada se publica sin que vos lo "
-        "apruebes*. ¿Cómo se llama tu negocio?"
+        "apruebes*."
     )
+
+
+def welcome(assistant_name: str) -> str:
+    return f"{_introduction(assistant_name)} {ASK_BUSINESS_NAME}"
+
+
+# Photos sent before the wizard is submitted: kept as Brand assets for later posts.
+def photos_kept(kept: int, sent: int) -> str:
+    """`kept` of the `sent` photos are being stored; past the cap that is fewer, or none. Present
+    tense: the photos are stored in the background, after this reply."""
+    received = "Recibí la foto 📸" if sent == 1 else "Recibí las fotos 📸"
+    if kept == 0:
+        return received
+    if kept == sent == 1:
+        return f"{received} La guardo para usarla en tus posts."
+    if kept == sent:
+        return f"{received} Las guardo para usarlas en tus posts."
+    if kept == 1:
+        return f"{received} Guardo 1 para usarla en tus posts."
+    return f"{received} Guardo {kept} para usarlas en tus posts."
+
+
+def welcome_with_photos(assistant_name: str, kept: int, sent: int) -> str:
+    return f"{_introduction(assistant_name)} {photos_kept(kept, sent)} {ASK_BUSINESS_NAME}"
+
+
+def photos_kept_ask_name(kept: int, sent: int) -> str:
+    return f"{photos_kept(kept, sent)} Antes, contame: {ASK_BUSINESS_NAME.lower()}"
+
+
+def photos_kept_link(kept: int, sent: int, url: str) -> str:
+    return f"{photos_kept(kept, sent)} {link_reminder(url)}"
+
+
+def photos_kept_form(kept: int, sent: int) -> str:
+    return f"{photos_kept(kept, sent)} Cuando completes el formulario que te mandé, arrancamos."
 
 
 def waitlist(assistant_name: str) -> str:
