@@ -37,6 +37,8 @@ from .store import Post, PostImage, PostStatus
 logger = logging.getLogger(__name__)
 
 MIN_SLIDES = 2
+# Instagram rejects a caption over this, hashtags included (Graph API error 2207010).
+INSTAGRAM_CAPTION_LIMIT = 2200
 # Everything before sending (knowledge, copy, scenes, render, waiting for an image slot) must fit
 # in this; past it the Post fails and the Owner can ask again (BUG-13)
 POST_DEADLINE_S = 240.0
@@ -584,4 +586,30 @@ async def with_logo(images: list[bytes], logo: bytes | None) -> list[bytes]:
 
 
 def post_text(caption: str, hashtags: list[str]) -> str:
-    return f"{caption}\n\n{' '.join(hashtags)}" if hashtags else caption
+    """Caption and hashtags, within Instagram's caption limit: an over-long caption is trimmed so
+    the hashtags still fit. Hashtags too long to fit at all are dropped whole from the end, never
+    cut, so no partial tag is published."""
+    kept = list(hashtags)
+    while kept and len(_tag_block(kept)) >= INSTAGRAM_CAPTION_LIMIT:
+        kept.pop()
+    if len(kept) < len(hashtags):
+        logger.warning("dropped %d hashtags to fit the caption limit", len(hashtags) - len(kept))
+    tags = _tag_block(kept)
+    return fit_caption(caption, INSTAGRAM_CAPTION_LIMIT - len(tags)) + tags
+
+
+def _tag_block(hashtags: list[str]) -> str:
+    return f"\n\n{' '.join(hashtags)}" if hashtags else ""
+
+
+def fit_caption(text: str, limit: int) -> str:
+    """`text` at most `limit` characters, cut at a sentence, line or word when one is near."""
+    if len(text) <= limit:
+        return text
+    logger.warning("post text is %d chars, trimmed to fit %d", len(text), limit)
+    room = limit - 1
+    cut = text[:room]
+    boundary = max(cut.rfind(". "), cut.rfind("\n"), cut.rfind(" "))
+    if boundary > room // 2:
+        cut = cut[:boundary]
+    return cut.rstrip() + "…"
