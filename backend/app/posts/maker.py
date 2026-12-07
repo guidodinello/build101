@@ -556,12 +556,19 @@ async def with_logo(images: list[bytes], logo: bytes | None) -> list[bytes]:
 
 def post_text(caption: str, hashtags: list[str]) -> str:
     """Caption and hashtags, within Instagram's caption limit: an over-long caption is trimmed so
-    the hashtags (at most `MAX_HASHTAGS` of them) still fit."""
-    tags = f"\n\n{' '.join(hashtags)}" if hashtags else ""
-    room = INSTAGRAM_CAPTION_LIMIT - len(tags)
-    if room <= 0:
-        return fit_caption(caption + tags, INSTAGRAM_CAPTION_LIMIT)
-    return fit_caption(caption, room) + tags
+    the hashtags still fit. Hashtags too long to fit at all are dropped whole from the end, never
+    cut, so no partial tag is published."""
+    kept = list(hashtags)
+    while kept and len(_tag_block(kept)) >= INSTAGRAM_CAPTION_LIMIT:
+        kept.pop()
+    if len(kept) < len(hashtags):
+        logger.warning("dropped %d hashtags to fit the caption limit", len(hashtags) - len(kept))
+    tags = _tag_block(kept)
+    return fit_caption(caption, INSTAGRAM_CAPTION_LIMIT - len(tags)) + tags
+
+
+def _tag_block(hashtags: list[str]) -> str:
+    return f"\n\n{' '.join(hashtags)}" if hashtags else ""
 
 
 def fit_caption(text: str, limit: int) -> str:

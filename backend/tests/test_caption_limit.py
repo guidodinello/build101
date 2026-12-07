@@ -30,3 +30,18 @@ def test_the_hashtags_survive_a_trimmed_caption() -> None:
     text = post_text("Mesa de roble. " * 300, hashtags)
     assert len(text) <= INSTAGRAM_CAPTION_LIMIT
     assert text.endswith("\n\n" + " ".join(hashtags))
+
+
+def test_hashtags_too_long_to_fit_are_dropped_whole_from_the_end() -> None:
+    long_tag = "#" + "m" * 1500
+    hashtags = ["#muebles", long_tag, "#" + "r" * 800]
+    text = post_text("Mesa de roble.", hashtags)
+    assert len(text) <= INSTAGRAM_CAPTION_LIMIT
+    assert text == "Mesa de roble.\n\n#muebles " + long_tag
+    assert "…" not in text
+
+
+def test_a_hashtag_longer_than_the_limit_never_ships_cut() -> None:
+    text = post_text("Mesa de roble. " * 10, ["#" + "m" * 3000])
+    assert len(text) <= INSTAGRAM_CAPTION_LIMIT
+    assert "#" not in text
