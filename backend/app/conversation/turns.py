@@ -234,7 +234,16 @@ class Turns:
         )
         text, steps = await self._run(sender, past, turn, channel)
         if not text:
-            await self._send_fallback(sender, past, event, step, channel)
+            told = started_action_message(steps)
+            if told is None:
+                await self._send_fallback(sender, past, event, step, channel)
+                return
+            # Like an Owner turn: the actions it started stay in the history, so the next turn
+            # knows a post is already on its way instead of starting another.
+            closed = [step, *steps, user_step(interrupted_note(told))]
+            await self._remember(sender, past, closed, told, offered=None)
+            sent_id = await send(channel, sender, told, event)
+            self.note_sent(sender, sent_id)
             return
         if isinstance(event, Published) and event.permalink and event.permalink not in text:
             # The link is data, not copy: it reaches the Owner exactly, whatever the model wrote.

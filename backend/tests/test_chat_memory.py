@@ -1,12 +1,14 @@
 """The orchestrator's memory and understanding (ADR 0030): context, notes, compaction, approval."""
 
+import asyncio
 import json
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 
 from app.agents.schemas import AssetAnalysis
-from app.conversation.events import PostSent, StaleButton
+from app.conversation.events import PhotosReceived, PostSent, StaleButton
 from app.conversation.factory import Chat
 from app.conversation.history import Compactor, ConversationSummary, InMemoryHistory
 from app.conversation.notes import InMemoryNotes
@@ -16,7 +18,7 @@ from app.copy import messages_es
 from app.llm.client import Step
 from app.posts.store import Post, PostImage
 from tests.conftest import make_image
-from tests.fakes import FakeChannel, ScriptedModel, call_reply, text_reply
+from tests.fakes import CountingImageGen, FakeChannel, ScriptedModel, call_reply, text_reply
 from tests.test_chat_handler import (
     CREATE,
     FOLLOW_UP,
@@ -300,6 +302,29 @@ async def test_a_failure_after_a_post_started_says_it_is_being_made_and_keeps_th
     await background.join()
     texts = [step_text(step) for step in await chat.history.get(SENDER)]
     assert texts[4].startswith(f"[post {POST_ID} sent to the Owner]")
+
+
+async def test_a_photo_event_that_fails_after_a_post_started_keeps_the_post_in_the_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.posts.maker.uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=POST_ID * 2))
+    )
+    model = ScriptedModel(replies=[CREATE], fail_after=1)
+    gate, channel = asyncio.Event(), FakeChannel()
+    chat, background = build(model, CountingImageGen(gate=gate))
+    chat.photos.add(SENDER, make_image((100, 100)), None)
+
+    await chat.notify(SENDER, PhotosReceived(("f1",)), channel)
+
+    assert channel.sent == [(SENDER, messages_es.POST_GENERATING)]
+    history = await chat.history.get(SENDER)
+    assert step_types(history) == ["user_input", "function_call", "function_result", "user_input"]
+    assert json.loads(history[2]["result"])["post_id"] == POST_ID
+    assert step_text(history[3]).startswith("[turn interrupted]")
+
+    gate.set()
+    await background.join()
 
 
 async def test_running_out_of_steps_after_a_post_started_behaves_the_same(

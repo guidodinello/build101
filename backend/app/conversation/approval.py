@@ -128,12 +128,16 @@ def publish_offer(text: str) -> Intent:
     if ending is None or "?" not in ending.group():  # "¿Lo subo? 🙌" still ends on its question
         return "none"
     head = body[: ending.start()]
-    start = max((match.end() for match in SENTENCE_END.finditer(head)), default=0)
+    ends = [match.end() for match in SENTENCE_END.finditer(head)]
+    start = ends[-1] if ends else 0
     last_sentence = head[start:]
-    if PUBLISH_QUESTION.search(last_sentence) is None:
+    if PUBLISH_QUESTION.search(last_sentence) is None or last_sentence.count("¿") > 1:
         return "none"
-    before = TRAILING_NOISE.search(head[:start])
-    if before is not None and "?" in before.group():
+    # The sentence before it must not be a question either, however it ends: "¿Te gusta… ¿Lo
+    # subo?" and "¿Te gusta! ¿Lo subo?" ask two things. Spanish opens a question with "¿", so
+    # either mark in it fails closed.
+    previous = head[ends[-2] if len(ends) > 1 else 0 : start]
+    if "?" in previous or "¿" in previous:
         return "none"
     return "approve_later" if wants_later(last_sentence) else "approve"
 
