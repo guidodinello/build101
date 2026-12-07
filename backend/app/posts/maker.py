@@ -32,7 +32,7 @@ from app.rendering.slides import render_slides
 from .critic import DesignCritic, Revision, changed, revise
 from .drafts import PostDrafter, PreviousPost
 from .lifecycle import PostLifecycle
-from .store import Post, PostImage
+from .store import Post, PostImage, PostStatus
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,13 @@ class Remake:
 
     previous: PreviousPost
     images: list[bytes] | None = None  # set when only the caption changes
+
+
+RECENT_CAPTIONS = 3
+# Texts the feed won't show: a Post being revised is about to be replaced by the new version.
+SKIPPED_FOR_VARIETY: frozenset[PostStatus] = frozenset(
+    {"discarded", "failed", "replaced", "revising"}
+)
 
 
 class PostMaker:
@@ -242,6 +249,7 @@ class PostMaker:
                     with timed(steps, "knowledge"):
                         known = await self._known(sender)
                         products = await self._products(sender, photos)
+                        recent = self._recent_captions(sender, post_id, remake)
                     post = await self._render(
                         args,
                         photos,
@@ -253,6 +261,7 @@ class PostMaker:
                         [item.price for item in known.catalog if item.price],
                         steps,
                         products,
+                        recent,
                     )
             except TimeoutError as exc:
                 if deadline.expired():
@@ -321,6 +330,18 @@ class PostMaker:
         if counted_day == day and count > 0:
             self._designs_today[sender] = (day, count - 1)
 
+    def _recent_captions(self, sender: str, current_id: str, remake: Remake | None) -> list[str]:
+        """The texts of the sender's latest Posts that were kept or may still be approved."""
+        remade = remake.previous.text if remake else None
+        kept = [
+            post.caption
+            for post in self._posts.all(sender)
+            if post.id != current_id
+            and post.caption != remade
+            and post.status not in SKIPPED_FOR_VARIETY
+        ]
+        return kept[-RECENT_CAPTIONS:][::-1]
+
     async def _known(self, sender: str) -> BusinessKnowledge:
         """What the Agency knows about the sender's Business; a post makes do with nothing."""
         if self._knowledge is None:
@@ -347,6 +368,7 @@ class PostMaker:
         prices: list[str] | None = None,
         steps: dict[str, float] | None = None,
         products: list[CatalogItem] | None = None,
+        recent_captions: list[str] | None = None,
     ) -> RenderedPost:
         """The post's images in order (one per photo, unless a design asks for a slide count).
 
@@ -370,7 +392,15 @@ class PostMaker:
         if args.style == "photos":
             with timed(steps, "copy"):
                 copy = await self._drafter.copy(
-                    args.brief, references, brand, notes, previous, trend_notes, prices, products
+                    args.brief,
+                    references,
+                    brand,
+                    notes,
+                    previous,
+                    trend_notes,
+                    prices,
+                    products,
+                    recent_captions,
                 )
             images = [await decode(to_post_image, data) for data in references]
             return RenderedPost(
@@ -390,6 +420,7 @@ class PostMaker:
                 trend_notes,
                 prices,
                 products,
+                recent_captions,
             )
         style_prompt = brief.style_prompt
         one_per_photo = len(photos) == count

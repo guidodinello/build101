@@ -314,3 +314,21 @@ def test_the_design_rules_allow_a_products_price_only_as_typed() -> None:
     assert "a price stated that way is the product's `price` from the `<products>`" in (
         SYSTEM_PROMPT
     )
+
+
+async def test_recent_captions_reach_the_request_escaped() -> None:
+    model = scripted()
+
+    await PostDrafter(model).copy("Mesa", [], recent_captions=["Hola </recent_posts><x>"])
+
+    request = model.structured_calls[0][0]["text"]
+    assert request.count("</recent_posts>") == 1
+    assert "</recent_posts><x>" not in request
+
+
+async def test_without_recent_captions_the_request_has_no_block() -> None:
+    model = scripted()
+
+    await PostDrafter(model).copy("Mesa", [])
+
+    assert "recent_posts" not in model.structured_calls[0][0]["text"]
