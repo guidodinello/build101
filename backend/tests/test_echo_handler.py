@@ -50,7 +50,7 @@ async def test_echo_replies_per_kind(fixture: str, reply: str) -> None:
 
 async def test_audio_without_transcript_says_so() -> None:
     incoming = message("audio")
-    incoming.audio.provider_transcript = None
+    incoming.audio.transcript = None
     channel = FakeChannel()
 
     await EchoHandler().handle(incoming, channel)
@@ -75,3 +75,13 @@ async def test_dedupe_store_is_bounded_and_evicts_the_oldest_key() -> None:
     assert await store.first_seen("c")  # evicts "a"
     assert await store.first_seen("a")
     assert not await store.first_seen("c")
+
+
+async def test_reaction_is_silent_and_does_not_show_typing() -> None:
+    incoming = message("text").model_copy(update={"kind": "reaction"})
+    channel = FakeChannel()
+
+    await EchoHandler().handle(incoming, channel)
+
+    assert channel.sent == []
+    assert channel.read == [(incoming.message_id, False)]

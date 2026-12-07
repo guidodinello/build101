@@ -38,7 +38,7 @@ from tests.test_chat_handler import SENDER, message
 
 BASE_URL = "https://backend.test"
 STARTED = text_reply("Dale, lo armo en video ⏳")
-READY = text_reply("¡Listo el video! ¿Te gusta? ¿Lo subo, o le cambio algo?")
+READY = text_reply("¡Listo el video! ¿Lo subo así como Reel o le cambio algo?")
 FAILED = text_reply("Uy, no me salió el video. El post sigue ahí.")
 TOLD = text_reply("Listo, ya está.")
 
@@ -161,8 +161,8 @@ def test_flag_off_builds_no_video_maker_and_flag_on_builds_one(
     off = Settings(inbound_handler="chat", gemini_api_key="k", public_backend_url=BASE_URL)
     on = off.model_copy(update={"video_gen_enabled": True, "video_gen": "mock"})
 
-    build_conversation(off, PublicImages(), FakePublisher())
-    build_conversation(on, PublicImages(), FakePublisher())
+    build_conversation(off, PublicImages(), FakePublisher(), PublicVideos())
+    build_conversation(on, PublicImages(), FakePublisher(), PublicVideos())
 
     chat_off, chat_on = built
     assert chat_off.video_maker is None
