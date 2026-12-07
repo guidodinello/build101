@@ -37,19 +37,32 @@ class PostSent:
         return "\n".join(lines)
 
 
+PostFailure = Literal["deadline", "image_service", "renderer", "failed"]
+
+
 @dataclass(frozen=True, slots=True)
 class PostFailed:
     post_id: str
     style: Literal["photos", "design"]
     photo_ids: tuple[str, ...]
     brief: str
+    reason: PostFailure = "failed"
+    images_sent: int = 0  # images that reached the Owner before the send failed
 
     def note(self) -> str:
-        return (
-            f"[post {self.post_id} failed] A {self.style} post from photos "
-            f'{" ".join(self.photo_ids)} (brief "{self.brief}") could not be made. '
-            "Nothing reached the Owner."
+        made = "took too long and was stopped" if self.reason == "deadline" else "could not be made"
+        reached = (
+            f"{self.images_sent} of its images already reached the Owner, the rest did not."
+            if self.images_sent
+            else "Nothing reached the Owner."
         )
+        note = (
+            f"[post {self.post_id} failed] A {self.style} post from photos "
+            f'{" ".join(self.photo_ids)} (brief "{self.brief}") {made}. {reached}'
+        )
+        if self.reason == "deadline":
+            note += " Tell them plainly it took too long and offer to try again."
+        return note
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +122,18 @@ class PublishFailed:
         return (
             f"[post {self.post_id} publish failed] Instagram did not take it. The Owner can try "
             "again with the Reintentar button under your message."
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PublishUnconfirmed:
+    post_id: str
+
+    def note(self) -> str:
+        return (
+            f"[post {self.post_id} publish unconfirmed] Instagram never confirmed whether it "
+            "went live, after checking for about 2 hours. Tell the Owner once to check their "
+            "Instagram account. It will not be published again."
         )
 
 
@@ -314,6 +339,7 @@ Event = (
     | Published
     | PublishPending
     | PublishFailed
+    | PublishUnconfirmed
     | PublishNotConnected
     | PhotosReceived
     | AudioUnclear
@@ -370,6 +396,8 @@ def fallback(event: Event) -> str | None:
     match event:
         case PostSent():
             return messages_es.post_actions()
+        case PostFailed(reason="deadline"):
+            return messages_es.POST_TIMED_OUT
         case PostFailed():
             return messages_es.JOB_FAILED
         case VideoSent():
@@ -384,6 +412,8 @@ def fallback(event: Event) -> str | None:
             return messages_es.PUBLISH_PENDING
         case PublishFailed():
             return messages_es.PUBLISH_FAILED
+        case PublishUnconfirmed():
+            return messages_es.PUBLISH_UNCONFIRMED
         case PublishNotConnected():
             return messages_es.NEED_IG
         case PhotosReceived(photo_ids=ids):
