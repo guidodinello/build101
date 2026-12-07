@@ -14,10 +14,19 @@ def test_long_text_is_cut_at_a_word_within_the_limit() -> None:
     caption = "Hola mundo. " * 400
     text = post_text(caption, ["#muebles"])
     assert len(text) <= INSTAGRAM_CAPTION_LIMIT
-    assert text.endswith("…")
-    assert not text[:-1].endswith(" ")
+    body, tags = text.rsplit("\n\n", 1)
+    assert tags == "#muebles"
+    assert body.endswith("…")
+    assert not body[:-1].endswith(" ")
 
 
 def test_unbroken_text_is_still_cut_to_the_limit() -> None:
     text = post_text("a" * 5000, [])
     assert len(text) == INSTAGRAM_CAPTION_LIMIT
+
+
+def test_the_hashtags_survive_a_trimmed_caption() -> None:
+    hashtags = ["#muebles", "#uruguay", "#roble", "#diseño", "#hogar"]
+    text = post_text("Mesa de roble. " * 300, hashtags)
+    assert len(text) <= INSTAGRAM_CAPTION_LIMIT
+    assert text.endswith("\n\n" + " ".join(hashtags))
