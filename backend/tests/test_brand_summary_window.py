@@ -323,11 +323,13 @@ async def test_a_send_cut_off_midway_leaves_the_summary_pending(rig: Rig) -> Non
 
 
 @requires_db
-async def test_an_unreadable_stored_brand_still_lets_the_message_through(rig: Rig) -> None:
+async def test_an_unreadable_stored_brand_still_lets_the_message_through(
+    rig: Rig, caplog: pytest.LogCaptureFixture
+) -> None:
     await add_business(rig, datetime.now(UTC) - timedelta(days=2))
     await rig.generate()
     async with rig.sessions() as db:
-        await db.execute(update(BrandBrainVersion).values(data={"not": "a brand"}))
+        await db.execute(update(BrandBrainVersion).values(data={"not": "a stored value"}))
         await db.commit()
 
     await rig.write("Listo")
@@ -335,3 +337,5 @@ async def test_an_unreadable_stored_brand_still_lets_the_message_through(rig: Ri
     assert rig.summaries() == []
     assert not await rig.summary_sent()
     assert len(rig.chat.handled) == 1
+    assert "stored brand invalid" in caplog.text
+    assert "a stored value" not in caplog.text

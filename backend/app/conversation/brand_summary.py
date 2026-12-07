@@ -10,6 +10,7 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -70,6 +71,15 @@ async def send_pending_summary(
         owner_phone = business.owner_phone
         try:
             brain = BrandBrain.model_validate(version.data)
+        except ValidationError as exc:
+            # No exc_info: a ValidationError's text carries the stored brand's values.
+            logger.warning(
+                "brand summary for %s not sent: stored brand invalid (%d errors)",
+                mask(owner_phone),
+                exc.error_count(),
+            )
+            return False
+        try:
             event = BrandSummaryReady(business.name or brain.business_name, brain.whatsapp_summary)
             await notify(owner_phone, event, channel)
         except Exception:
