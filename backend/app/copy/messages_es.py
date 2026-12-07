@@ -89,26 +89,35 @@ def welcome(assistant_name: str) -> str:
 
 
 # Photos sent before the wizard is submitted: kept as Brand assets for later posts.
-def photos_kept(count: int) -> str:
-    if count > 1:
-        return "Guardé las fotos para usarlas en tus posts 📸"
-    return "Guardé la foto para usarla en tus posts 📸"
+def photos_kept(kept: int, sent: int) -> str:
+    """`kept` of the `sent` photos are being stored; past the cap that is fewer, or none. Present
+    tense: the photos are stored in the background, after this reply."""
+    received = "Recibí la foto 📸" if sent == 1 else "Recibí las fotos 📸"
+    if kept == 0:
+        return received
+    if kept == sent == 1:
+        return f"{received} La guardo para usarla en tus posts."
+    if kept == sent:
+        return f"{received} Las guardo para usarlas en tus posts."
+    if kept == 1:
+        return f"{received} Guardo 1 para usarla en tus posts."
+    return f"{received} Guardo {kept} para usarlas en tus posts."
 
 
-def welcome_with_photos(assistant_name: str, count: int) -> str:
-    return f"{_introduction(assistant_name)} {photos_kept(count)} {ASK_BUSINESS_NAME}"
+def welcome_with_photos(assistant_name: str, kept: int, sent: int) -> str:
+    return f"{_introduction(assistant_name)} {photos_kept(kept, sent)} {ASK_BUSINESS_NAME}"
 
 
-def photos_kept_ask_name(count: int) -> str:
-    return f"{photos_kept(count)} Antes, contame: {ASK_BUSINESS_NAME.lower()}"
+def photos_kept_ask_name(kept: int, sent: int) -> str:
+    return f"{photos_kept(kept, sent)} Antes, contame: {ASK_BUSINESS_NAME.lower()}"
 
 
-def photos_kept_link(count: int, url: str) -> str:
-    return f"{photos_kept(count)} {link_reminder(url)}"
+def photos_kept_link(kept: int, sent: int, url: str) -> str:
+    return f"{photos_kept(kept, sent)} {link_reminder(url)}"
 
 
-def photos_kept_form(count: int) -> str:
-    return f"{photos_kept(count)} Cuando completes el formulario que te mandé, arrancamos."
+def photos_kept_form(kept: int, sent: int) -> str:
+    return f"{photos_kept(kept, sent)} Cuando completes el formulario que te mandé, arrancamos."
 
 
 def waitlist(assistant_name: str) -> str:

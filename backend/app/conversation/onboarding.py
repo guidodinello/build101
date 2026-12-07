@@ -208,7 +208,7 @@ class OnboardingGate:
             await channel.send_text(sender, reply)
 
     async def _kept_reply(self, sender: str, photos: list[Photo], early: EarlyPhotos) -> str:
-        """Keep what fits under the cap and say so, with what onboarding still needs."""
+        """Keep what fits under the cap and say how many, with what onboarding still needs."""
         count = len(photos)
         async with self._sessions() as db:
             business = await db.scalar(
@@ -225,17 +225,17 @@ class OnboardingGate:
                 welcome(business)
                 self._welcomed_at.set(sender, time.time())
                 self._last_prompt.set(sender, time.monotonic())
-                reply = messages_es.welcome_with_photos(self._assistant_name, count)
+                reply = messages_es.welcome_with_photos(self._assistant_name, kept, count)
             elif state == OnboardingState.AWAITING_NAME:
                 self._last_prompt.set(sender, time.monotonic())
-                reply = messages_es.photos_kept_ask_name(count)
+                reply = messages_es.photos_kept_ask_name(kept, count)
             elif state == OnboardingState.AWAITING_WEB_FORM and self._prompted_recently(sender):
-                reply = messages_es.photos_kept_form(count)
+                reply = messages_es.photos_kept_form(kept, count)
             elif state == OnboardingState.AWAITING_WEB_FORM:
-                reply = messages_es.photos_kept_link(count, self._new_link(db, business))
+                reply = messages_es.photos_kept_link(kept, count, self._new_link(db, business))
             else:
                 # The form was submitted while the batch waited.
-                reply = messages_es.photos_kept(count)
+                reply = messages_es.photos_kept(kept, count)
             await db.commit()
             business_id = business.id
         self._keeping[business_id] += kept

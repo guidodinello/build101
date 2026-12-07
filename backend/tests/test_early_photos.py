@@ -100,7 +100,7 @@ async def test_a_first_photo_is_kept_and_answered_with_the_welcome(rig: Rig) -> 
     assert asset.owner_hint == "me llegó esta mesa"
     assert asset.analysis is not None
     assert asset.analysis["description"] == "Mesa de roble en el living"
-    assert rig.replies() == [messages_es.welcome_with_photos(ASSISTANT, 1)]
+    assert rig.replies() == [messages_es.welcome_with_photos(ASSISTANT, 1, 1)]
     assert (await rig.business()).onboarding_state == "awaiting_name"
     assert rig.chat.handled == []
 
@@ -111,7 +111,7 @@ async def test_a_photo_while_waiting_for_the_name_is_kept_and_asks_for_it(rig: R
     await rig.send(photo())
 
     assert len(await rig.assets()) == 1
-    assert rig.replies() == [messages_es.photos_kept_ask_name(1)]
+    assert rig.replies() == [messages_es.photos_kept_ask_name(1, 1)]
     business = await rig.business()
     assert (business.onboarding_state, business.name) == ("awaiting_name", "Muebles Ramírez")
 
@@ -139,7 +139,7 @@ async def test_a_photo_while_waiting_for_the_form_is_kept_and_points_to_the_wiza
 
     assert len(await rig.assets()) == 1
     [reply] = rig.replies()
-    assert reply.startswith(messages_es.photos_kept(1))
+    assert reply.startswith(messages_es.photos_kept(1, 1))
     assert f"{FRONTEND}/o/" in reply
 
 
@@ -152,7 +152,7 @@ async def test_a_photo_right_after_a_reminder_points_to_the_wizard_without_a_new
 
     reminder, reply = rig.replies()
     assert f"{FRONTEND}/o/" in reminder
-    assert reply == messages_es.photos_kept_form(1)
+    assert reply == messages_es.photos_kept_form(1, 1)
     assert len(await rig.assets()) == 1
 
 
@@ -163,18 +163,33 @@ async def test_an_album_gets_one_reply(rig: Rig) -> None:
         message("text", kind="album", text=None), photo("wamid.P1"), photo("wamid.P2")
     )
 
-    assert rig.replies() == [messages_es.photos_kept_ask_name(2)]
+    assert rig.replies() == [messages_es.photos_kept_ask_name(2, 2)]
     assert len(await rig.assets()) == 2
 
 
-async def test_past_the_cap_photos_are_answered_but_not_kept_or_described(rig: Rig) -> None:
+async def test_past_the_cap_photos_are_answered_without_claiming_they_were_kept(rig: Rig) -> None:
     await add_business(rig, "awaiting_name")
 
     await rig.send(*(photo(f"wamid.P{n}") for n in range(CAP + 2)))
 
     assert len(await rig.assets()) == CAP
     assert len(rig.model.structured_calls) == CAP
-    assert rig.replies() == [messages_es.photos_kept_ask_name(1)] * (CAP + 2)
+    kept, not_kept = messages_es.photos_kept_ask_name(1, 1), messages_es.photos_kept_ask_name(0, 1)
+    assert rig.replies() == [kept] * CAP + [not_kept] * 2
+    assert "guardo" not in not_kept.lower()
+
+
+async def test_an_album_past_the_cap_says_how_many_photos_were_kept(rig: Rig) -> None:
+    await add_business(rig, "awaiting_name")
+    await rig.send(*(photo(f"wamid.P{n}") for n in range(CAP - 1)))
+
+    await rig.send_together(
+        message("text", kind="album", text=None), photo("wamid.A1"), photo("wamid.A2")
+    )
+
+    assert rig.replies()[-1] == messages_es.photos_kept_ask_name(1, 2)
+    assert "Guardo 1 " in rig.replies()[-1]
+    assert len(await rig.assets()) == CAP
 
 
 async def test_an_unreadable_photo_gets_the_chat_answer_and_onboarding_goes_on(rig: Rig) -> None:

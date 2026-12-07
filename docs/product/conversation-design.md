@@ -34,7 +34,7 @@ Messages for the Owner. Since [ADR 0026](../decisions/0026-owner-messages-from-t
 | `welcome` | Flow 1, first message | ¡Hola! 👋 Soy {assistant_name}, tu agencia de marketing en WhatsApp. Te ayudo a planear, crear y publicar contenido para tus redes, y *nada se publica sin que vos lo apruebes*. ¿Cómo se llama tu negocio? | — |
 | `name_ack_link` | Flow 1, name received | ¡Buenísimo, {business_name}! Para conocer tu marca necesito unos datos y algunas fotos. Son 5 minutos desde el celu 👇 {onboarding_url} | — |
 | `link_reminder` | Message while `awaiting_web_form` | Para arrancar me falta que completes esto (5 min) 👇 {onboarding_url} | — |
-| `photos_kept` | Photos sent before the form is submitted (Flow 1, step 6), the first part of each reply below; plural for an album | Guardé la foto para usarla en tus posts 📸 / Guardé las fotos para usarlas en tus posts 📸 | — |
+| `photos_kept` | Photos sent before the form is submitted (Flow 1, step 6), the first part of each reply below. Present tense: the photos are stored after the reply. Says how many were kept when the cap cuts an album short, and only that they arrived when none fit | Recibí la foto 📸 La guardo para usarla en tus posts. / Recibí las fotos 📸 Las guardo para usarlas en tus posts. / Recibí las fotos 📸 Guardo 2 para usarlas en tus posts. / Recibí la foto 📸 | — |
 | `welcome_with_photos` | Photos as the first message | The `welcome` with `photos_kept` before its question | — |
 | `photos_kept_ask_name` | Photos while `awaiting_name` | {photos_kept} Antes, contame: ¿cómo se llama tu negocio? | — |
 | `photos_kept_link` | Photos while `awaiting_web_form`, reminder due | {photos_kept} {link_reminder} | — |
