@@ -479,7 +479,9 @@ def context_block(
     listed = {photo.asset_id for photo in recent if photo.asset_id}
     kept = [photo for photo in library or [] if photo.asset_id not in listed]
     if kept:
-        described = "\n".join(f"- {photo.id}: {escape(photo.caption or '')}" for photo in kept)
+        described = "\n".join(
+            f"- {photo.id}{quality_tag(photo)}: {escape(photo.caption or '')}" for photo in kept
+        )
         block += f"\n<brand_photos>\n{described}\n</brand_photos>"
     if has_logo:
         block += "\n<brand_logo>uploaded</brand_logo>"
@@ -490,8 +492,16 @@ def local_time(now: datetime) -> str:
     return f"{WEEKDAYS[now.weekday()]} {now:%d/%m/%Y %H:%M}"
 
 
+# Right after the photo id, before any text the Owner wrote, so a caption can't forge or hide it.
+LOW_QUALITY_TAG = " [low quality]"
+
+
+def quality_tag(photo: Photo) -> str:
+    return LOW_QUALITY_TAG if photo.low_quality else ""
+
+
 def describe_photo(photo: Photo) -> str:
-    line = f"- {photo.id} sent {photo.received_at:%H:%M}"
+    line = f"- {photo.id}{quality_tag(photo)} sent {photo.received_at:%H:%M}"
     if photo.caption:
         line += f', caption "{escape(photo.caption)}"'
     if photo.description:
