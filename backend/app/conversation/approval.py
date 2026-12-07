@@ -41,10 +41,12 @@ ORDINALS = {
 LAST_WORDS = frozenset({"ultimo", "ultima"})
 # A whole reply made of these answers yes to the publish question the Owner was just asked.
 YES_WORDS = frozenset(
-    {"si", "dale", "ok", "okay", "oka", "okey", "va", "joya", "perfecto", "listo", "genial"}
-    | {"buenisimo", "barbaro", "excelente", "mandale", "metele", "adelante", "claro", "obvio"}
-    | {"bueno", "bien", "seguro", "sale", "anda", "andale"}
+    {"si", "dale", "ok", "okay", "oka", "okey", "va", "joya", "listo", "mandale", "metele"}
+    | {"adelante", "claro", "obvio", "bueno", "seguro", "sale", "anda", "andale"}
 )
+YES_PHRASES = (("de", "una"),)
+# Praise answers "¿te gusta?", not "¿lo subo?": only next to a yes ("buenísimo, dale").
+PRAISE_WORDS = frozenset({"genial", "buenisimo", "barbaro", "excelente", "perfecto", "bien"})
 YES_FILLER = frozenset(
     {"de", "una", "nomas", "ya", "ahora", "porfa", "por", "favor", "gracias", "para", "che"}
     | {"esta", "asi", "todo", "que", "lo", "la", "re", "mil", "muy"}
@@ -59,6 +61,7 @@ PUBLISH_QUESTION = re.compile(
 KEYCAP = re.compile(r"[0-9#*]\ufe0f?\u20e3")  # "1️⃣": a digit that is an emoji
 # Everything after the last word: spaces, "?", "!", emoji, WhatsApp's _*~ formatting.
 TRAILING_NOISE = re.compile(r"[\W_]+$")
+WORD = re.compile(r"[^\W_]")
 # A sentence ends at ".", "!", "?" or "…" before a space, at a line break, or at "?¿" / "!¡":
 # not at the dot of "$1.500" or "x.com".
 SENTENCE_END = re.compile(r"[.!?…]+\s|\n|(?<=[?!])(?=[¿¡])")
@@ -96,30 +99,51 @@ def wants_later(text: str) -> bool:
 
 
 def is_yes(text: str) -> bool:
-    """A reply that is only a yes: "sí", "dale!", "ok, de una", "👍"."""
+    """A reply that is only a yes: "sí", "dale!", "ok, de una", "👍", "buenísimo, dale".
+
+    Praise alone ("genial", "está muy bien") is not a yes.
+    """
     if "?" in text:
         return False
     words = normalize(text)
-    if not words:
-        return any(emoji in text for emoji in YES_EMOJI)
-    return bool(YES_WORDS.intersection(words)) and all(
-        word in YES_WORDS or word in YES_FILLER for word in words
+    says_yes = (
+        bool(YES_WORDS.intersection(words))
+        or any(tuple(words[n : n + 2]) in YES_PHRASES for n in range(len(words)))
+        or any(emoji in text for emoji in YES_EMOJI)
+    )
+    return says_yes and all(
+        word in YES_WORDS or word in YES_FILLER or word in PRAISE_WORDS for word in words
     )
 
 
 def publish_offer(text: str) -> Intent:
     """What a bare "sí" to the assistant's message would mean: publish now, later, or nothing.
 
-    Only the last sentence counts: a publish question in the middle of a reply (or followed by
-    another question) must not turn the Owner's next "bien" into an approval. A question about
-    later ("¿Te parece si lo subo mañana?") offers what "subilo mañana" asks for, not a publish.
+    The publish question must be the last sentence and the only question at the end: one in the
+    middle of a reply, or right after another question ("¿Te gusta? ¿Lo subo?"), must not turn
+    the Owner's next "sí" into an approval. A question about later ("¿Te parece si lo subo
+    mañana?") offers what "subilo mañana" asks for, not a publish.
     """
     body = plain(KEYCAP.sub("", text))
     ending = TRAILING_NOISE.search(body)
     if ending is None or "?" not in ending.group():  # "¿Lo subo? 🙌" still ends on its question
         return "none"
-    last_sentence = SENTENCE_END.split(body[: ending.start()])[-1]
-    if PUBLISH_QUESTION.search(last_sentence) is None:
+    head = body[: ending.start()]
+    ends = [match.end() for match in SENTENCE_END.finditer(head)]
+    start = ends[-1] if ends else 0
+    last_sentence = head[start:]
+    if PUBLISH_QUESTION.search(last_sentence) is None or last_sentence.count("¿") > 1:
+        return "none"
+    # The sentence before it must not be a question either, however it ends: "¿Te gusta… ¿Lo
+    # subo?" and "¿Te gusta! ¿Lo subo?" ask two things. Spanish opens a question with "¿", so
+    # either mark in it fails closed. Breaks with no words between them (a blank line, an emoji,
+    # "...") are skipped, so they can't hide that question.
+    previous = ""
+    for begin in reversed([0, *ends[:-1]]):
+        previous = head[begin:start]
+        if WORD.search(previous):
+            break
+    if "?" in previous or "¿" in previous:
         return "none"
     return "approve_later" if wants_later(last_sentence) else "approve"
 
@@ -165,6 +189,7 @@ def decide(
     listed: list[str] | None,
     has_photos: bool,
     offered: Offer | None = None,
+    revising: frozenset[str] = frozenset(),
 ) -> tuple[Approval, list[str] | None]:
     """The Approval for one turn and the post ids the next turn may name by number.
 
@@ -178,16 +203,23 @@ def decide(
     `offered`: the post the assistant's last message asked to publish ("¿Lo subo?"), so a bare
     "sí" or "dale" is an explicit answer to that question. A yes to publishing it later gets the
     answer "subilo mañana" gets.
+
+    `revising`: the posts whose new version is being made. None of them can be approved, and
+    while one is, "subilo" waits for it rather than guess another post was meant.
     """
     if has_photos:
         return Approval(), None
     if listed and (number := ordinal(text, len(listed))):
-        return approve_if_pending(listed[number - 1], pending), None
+        return approve_if_pending(listed[number - 1], pending, revising), None
     if offered and is_yes(text):
         if offered.later:
             return Approval(reason="scheduling_not_available"), None
-        return approve_if_pending(offered.post_id, pending), None
+        return approve_if_pending(offered.post_id, pending, revising), None
+    if revising and is_yes(text):
+        return Approval(reason="revision_in_progress"), None
     match classify(text):
+        case "approve" if revising:
+            return Approval(reason="revision_in_progress"), None
         case "approve" if len(pending) == 1:
             return Approval(post_id=pending[0].id), None
         case "approve" if pending:
@@ -203,7 +235,11 @@ def decide(
             return Approval(), None
 
 
-def approve_if_pending(post_id: str, pending: list[Post]) -> Approval:
+def approve_if_pending(
+    post_id: str, pending: list[Post], revising: frozenset[str] = frozenset()
+) -> Approval:
+    if post_id in revising:
+        return Approval(reason="revision_in_progress")
     if any(post.id == post_id for post in pending):
         return Approval(post_id=post_id)
     return Approval(reason="post_not_pending")

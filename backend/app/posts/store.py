@@ -17,6 +17,7 @@ PostStatus = Literal[
     "failed",  # definite failure only; [Reintentar] publishes again with a new key
     "publish_unconfirmed",  # still pending after the last follow-up: never republished on its own
     "replaced",  # a newer revision was sent; no longer approvable
+    "revising",  # its new version is being made: nothing approves or publishes it (BUG-3)
 ]
 # Statuses a post keeps while a publish may still be running or resolving.
 BUSY: frozenset[PostStatus] = frozenset({"publishing", "publish_pending"})

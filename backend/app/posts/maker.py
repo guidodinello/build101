@@ -201,6 +201,8 @@ class PostMaker:
             return {"error": "daily_limit"}
 
         self._generating.add(sender)
+        if args.replaces:
+            self._posts.begin_revision(sender, args.replaces)
         if generates:
             self._designs_today[sender] = (today, designs_today + 1)
         for photo in photos:
@@ -291,13 +293,15 @@ class PostMaker:
             )
             if counted_on is not None and not delivered:
                 self._give_back_design(sender, counted_on)
+            restored = bool(args.replaces) and self._posts.cancel_revision(sender, args.replaces)
             event = PostFailed(
                 post_id,
                 args.style,
                 tuple(photo.id for photo in photos),
                 args.brief,
-                reason,
-                len(delivered),
+                replaces=args.replaces if restored else None,
+                reason=reason,
+                images_sent=len(delivered),
             )
         except asyncio.CancelledError:
             # Shutdown cancelled it: no Owner message now, but a design that never reached them
