@@ -38,7 +38,9 @@ def claude_content(block: Content) -> BetaImageBlockParam | BetaTextBlockParam:
 
 def image_source(block: interactions.ImageContentParam) -> BetaBase64ImageSourceParam:
     media_type, data = block.get("mime_type"), block.get("data")
-    if not is_claude_media_type(media_type) or data is None:
+    # Gemini's data may also be raw bytes; app/llm/client.py always sends base64 text, and the
+    # Messages API's base64 source takes only that.
+    if not is_claude_media_type(media_type) or not isinstance(data, str):
         raise ValueError(f"unsupported image for Claude: {media_type}")
     return {"type": "base64", "media_type": media_type, "data": data}
 
