@@ -1,6 +1,7 @@
 """What the Owner's next "sí" or "la segunda" means, kept between turns (ADR 0007, ADR 0038)."""
 
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any, Protocol, override
 
 from sqlalchemy import select, update
@@ -17,6 +18,9 @@ class ApprovalContext:
     listed: tuple[str, ...] = ()
     # The post the assistant's last message asked to publish, which a bare "sí" approves.
     offered: Offer | None = None
+    # When a post arrived incomplete, until the Owner is asked about an older one: "subilo" may
+    # mean the incomplete one, so it doesn't approve a post that was already there by then.
+    incomplete_at: datetime | None = None
 
 
 class ApprovalContexts(Protocol):
@@ -82,9 +86,15 @@ def _to_json(context: ApprovalContext) -> dict[str, Any]:
             "later": offered.later,
             "message_id": offered.message_id,
         },
+        "incomplete_at": context.incomplete_at and context.incomplete_at.isoformat(),
     }
 
 
 def _from_json(stored: dict[str, Any]) -> ApprovalContext:
     offered = stored.get("offered")
-    return ApprovalContext(tuple(stored.get("listed") or ()), Offer(**offered) if offered else None)
+    incomplete_at = stored.get("incomplete_at")
+    return ApprovalContext(
+        tuple(stored.get("listed") or ()),
+        Offer(**offered) if offered else None,
+        datetime.fromisoformat(incomplete_at) if incomplete_at else None,
+    )

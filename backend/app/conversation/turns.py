@@ -43,6 +43,7 @@ from .events import (
     Event,
     PhotosReceived,
     PostApproved,
+    PostFailed,
     PostSent,
     Published,
     VideoSent,
@@ -161,7 +162,9 @@ class Turns:
             if reply is None:
                 return messages_es.REPLY_FAILED
             steps.append(user_step(interrupted_note(reply)))
-        await self._remember(sender, past, [turn.stored, *steps], reply, offered=None)
+        await self._remember(
+            sender, past, [turn.stored, *steps], reply, older_post_asked_about(steps)
+        )
         return reply
 
     async def note_sent(self, sender: str, message_id: str) -> None:
@@ -230,6 +233,8 @@ class Turns:
                 # Already approved or replaced while this waited for the lock: nothing to ask.
                 await self._history_extend(sender, past, [step])
                 return
+        if incomplete_post(event):
+            await self._lifecycle.note_incomplete(sender)  # before the model, which may fail
         with_photos = isinstance(event, PhotosReceived)
         turn = _Turn(
             step,
@@ -256,7 +261,12 @@ class Turns:
         if isinstance(event, Published) and event.permalink and event.permalink not in text:
             # The link is data, not copy: it reaches the Owner exactly, whatever the model wrote.
             text = f"{text}\n{event.permalink}"
-        await self._remember(sender, past, [step, *steps], text, offered_post(event))
+        if incomplete_post(event):
+            # Whatever it asks, a "sí" to this message must not publish an older post
+            await self._history_extend(sender, past, [step, *steps])
+            log_reply(sender, text)
+        else:
+            await self._remember(sender, past, [step, *steps], text, offered_post(event))
         sent_id = await send(channel, sender, text, event)
         await self.note_sent(sender, sent_id)
 
@@ -316,7 +326,8 @@ class Turns:
             return
         told = user_step(f'{event.note()}\nThe Owner was told: "{text}"')
         await self._history_extend(sender, past, [told])
-        await self._lifecycle.note_reply(sender, text, offered_post(event))
+        if not incomplete_post(event):
+            await self._lifecycle.note_reply(sender, text, offered_post(event))
         sent_id = await send(channel, sender, text, event)
         await self.note_sent(sender, sent_id)
 
@@ -424,11 +435,33 @@ def started_action_message(steps: list[Step]) -> str | None:
     return next((text for names, text in STARTED_ACTIONS if started & names), None)
 
 
+def older_post_asked_about(steps: list[Step]) -> str | None:
+    """The older post this turn's reply is about, if `approve_post` told the model that "subilo"
+    was unclear because a newer post arrived incomplete."""
+    for step in steps:
+        match step:
+            case {"type": "function_result", "name": "approve_post", "result": str() as result}:
+                match json.loads(result):
+                    case {"error": "incomplete_post_sent", "pending": [{"post_id": str() as id_}]}:
+                        return id_
+                    case _:
+                        pass
+            case _:
+                pass
+    return None
+
+
 def interrupted_note(told: str) -> str:
     return (
         "[turn interrupted] Your reply to the Owner's message above failed after the actions "
         f'above started; they are under way. The Owner was told: "{told}"'
     )
+
+
+def incomplete_post(event: Event) -> bool:
+    """The event is about a post the Owner has, or may have, only in part: a send that failed
+    may still have arrived."""
+    return isinstance(event, PostFailed) and (event.half_sent or event.reason == "delivery")
 
 
 def offered_post(event: Event) -> str | None:

@@ -233,6 +233,20 @@ async def test_a_yes_and_a_numbered_pick_still_mean_the_same_after_a_restart(
     assert (said.post_id, said.source) == (posts[0].id, "yes")
 
 
+async def test_an_incomplete_post_still_blocks_subilo_after_a_restart(sessions: Sessions) -> None:
+    await add_business(sessions)
+    storage = FakeStorage()
+    lifecycle = boot(sessions, storage)
+    await lifecycle.add(new_post())
+    await lifecycle.note_incomplete(SENDER)
+
+    said = await boot(sessions, storage).approval_for(
+        SENDER, "subilo", attached=False, recent_photos=[]
+    )
+
+    assert (said.post_id, said.reason) == (None, "incomplete_post_sent")
+
+
 async def test_a_design_is_revised_after_a_restart_from_its_photos_and_style(
     sessions: Sessions,
 ) -> None:

@@ -192,6 +192,8 @@ def decide(
     has_photos: bool,
     offered: Offer | None = None,
     revising: frozenset[str] = frozenset(),
+    arriving: bool = False,
+    incomplete: bool = False,
 ) -> tuple[Approval, list[str] | None]:
     """The Approval for one turn and the post ids the next turn may name by number.
 
@@ -208,17 +210,27 @@ def decide(
 
     `revising`: the posts whose new version is being made. None of them can be approved, and
     while one is, "subilo" waits for it rather than guess another post was meant.
+
+    `arriving`: a post's images are going out right now, so "subilo" or a "sí" may be about it.
+
+    `incomplete`: the last post they got arrived in part and can't be approved, so "subilo" or a
+    "sí" doesn't approve the older one still pending until the Owner was asked about it.
     """
     if has_photos:
         return Approval(), None
+    wants_it_out = is_yes(text) or classify(text) == "approve"
     if listed and (number := ordinal(text, len(listed))):
         return approve_if_pending(listed[number - 1], pending, "numbered", revising), None
+    if arriving and wants_it_out:
+        return Approval(reason="post_arriving"), None
     if offered and is_yes(text):
         if offered.later:
             return Approval(reason="scheduling_not_available"), None
         return approve_if_pending(offered.post_id, pending, "yes", revising), None
     if revising and is_yes(text):
         return Approval(reason="revision_in_progress"), None
+    if incomplete and not revising and len(pending) == 1 and wants_it_out:
+        return Approval(reason="incomplete_post_sent", pending=numbered(pending)), None
     match classify(text):
         case "approve" if revising:
             return Approval(reason="revision_in_progress"), None

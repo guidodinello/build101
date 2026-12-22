@@ -8,9 +8,12 @@ from typing import Any, override
 import httpx
 import pytest
 from PIL import Image
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.agents.schemas import BrandBrain
 from app.background import BackgroundWork
+from app.channels.base import ChannelError
+from app.conversation.approval import publish_offer
 from app.conversation.events import Event, Notify, PostFailed, PostSent, fallback
 from app.conversation.outbound import WHATSAPP_CAPTION_MAX
 from app.conversation.photos import LOCAL_TZ, InMemoryPhotos
@@ -131,6 +134,7 @@ def maker(
         critic=critic,
         background=background,
         deadline_s=deadline_s,
+        send_retry_pause_s=0,
     )
     return posts, background
 
@@ -1085,7 +1089,7 @@ async def test_a_design_that_reached_the_owner_in_part_still_counts(
     await background.join()
 
     assert [type(event) for event in events] == [PostFailed]
-    assert "1 of its images already reached the Owner" in events[0].note()
+    assert "1 of its 2 images reached the Owner" in events[0].note()
     assert "Nothing reached the Owner" not in events[0].note()
     assert await posts.create_post(SENDER, design, FakeChannel(), drop) == {"error": "daily_limit"}
 
@@ -1414,3 +1418,297 @@ async def test_a_revision_whose_post_changed_meanwhile_does_not_start(
     assert old.status == "discarded"
     assert image_gen.calls == []
     await background.join()
+
+
+# Keeping what was finished (#214)
+
+
+@dataclass
+class BlockedScene(CountingImageGen):
+    """Blocks one slide's scene the first `times` calls for it."""
+
+    scene: str = "scene 3"
+    times: int = 99
+
+    async def generate(
+        self, prompt: str, reference_images: list[bytes], *args: Any, **kwargs: Any
+    ) -> GeneratedImage:
+        if self.scene in prompt and self.asked(self.scene) < self.times:
+            self.calls.append(prompt)
+            raise ImageGenBlocked("SAFETY")
+        return await super().generate(prompt, reference_images, *args, **kwargs)
+
+    def asked(self, scene: str) -> int:
+        return sum(scene in call for call in self.calls)
+
+
+async def five_slides(
+    photos: InMemoryPhotos,
+    image_gen: ImageGenPort,
+    channel: FakeChannel,
+    slides: int = 5,
+    **options: Any,
+) -> list[Event]:
+    events: list[Event] = []
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(slides)})
+    posts, background = maker(model, image_gen, photos, **options)
+    await posts.create_post(
+        SENDER,
+        {"brief": "mesa", "asset_ids": ["f1"], "style": "design", "slide_count": slides},
+        channel,
+        recorder(events),
+    )
+    await background.join()
+    return events
+
+
+async def test_a_slide_that_works_on_its_last_try_completes_the_carousel(
+    photos: InMemoryPhotos, caplog: pytest.LogCaptureFixture
+) -> None:
+    image_gen, channel = BlockedScene(times=2), FakeChannel()
+
+    with caplog.at_level("INFO"):
+        [event] = await five_slides(photos, image_gen, channel)
+
+    assert isinstance(event, PostSent) and event.image_count == 5
+    assert event.missing_slides == ()
+    assert [image_gen.asked(f"scene {n}") for n in range(1, 6)] == [1, 1, 3, 1, 1]
+    assert len(channel.images) == 5
+    assert "slide attempts 1:1 2:1 3:3 4:1 5:1)" in caplog.text
+
+
+async def test_a_carousel_goes_out_without_the_slide_that_could_not_be_made(
+    photos: InMemoryPhotos, caplog: pytest.LogCaptureFixture
+) -> None:
+    store, channel = PostLifecycle(), FakeChannel()
+
+    with caplog.at_level("INFO"):
+        [event] = await five_slides(photos, BlockedScene(), channel, store=store)
+
+    numbers = [(caption or "").split("\n")[0] for caption in captions(channel)]
+    assert numbers == ["1/4", "2/4", "3/4", "4/4"]
+    assert isinstance(event, PostSent)
+    assert event.headlines == ("Slide 1", "Slide 2", "Slide 4", "Slide 5")
+    assert event.missing_slides == ((3, "Slide 3"),)
+    assert 'left out: slide 3 "Slide 3"' in event.note()
+    assert "not made: 3)" in caplog.text
+    told = fallback(event)
+    assert told is not None and "el slide 3" in told
+    assert publish_offer(told) == "approve"
+    [post] = await store.pending(SENDER)
+    assert (len(post.images), post.slide_count) == (4, 5)  # a redo asks for all 5 again
+
+
+async def test_a_new_scene_after_a_missing_slide_uses_the_right_photo(
+    photos: InMemoryPhotos,
+) -> None:
+    """The critic numbers the slides as they are left, so photo 3 is now slide 2's."""
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(3)})
+    critic = SequenceModel([DesignReview(slides=[slide_fix(2, new_scene=True)])])
+    image_gen, channel = BlockedScene(scene="scene 2"), FakeChannel()
+    posts, background = maker(model, image_gen, photos, critic=DesignCritic(critic))
+
+    await design(posts, background, channel)
+
+    assert len(channel.images) == 2
+    [first, redone] = [
+        references
+        for prompt, references in zip(
+            [call for call in image_gen.calls if "scene 2" not in call],
+            image_gen.references,
+            strict=True,
+        )
+        if "scene 3" in prompt
+    ]
+    assert first == redone
+
+
+@pytest.mark.parametrize(
+    ("scene", "slides", "calls"),
+    [("scene 1", 5, 2), ("scene 2", 2, 4)],
+    ids=["the cover", "the second of two"],
+)
+async def test_a_design_without_its_cover_or_a_second_slide_fails(
+    photos: InMemoryPhotos, scene: str, slides: int, calls: int
+) -> None:
+    image_gen, channel = BlockedScene(scene=scene), FakeChannel()
+
+    [event] = await five_slides(photos, image_gen, channel, slides)
+
+    assert isinstance(event, PostFailed) and event.reason == "image_service"
+    assert len(image_gen.calls) == calls
+    assert channel.images == []
+
+
+@dataclass
+class FlakyChannel(FakeChannel):
+    """Fails the sends listed by attempt number, images and texts counted together."""
+
+    failing: frozenset[int] = frozenset()
+    attempts: int = 0
+
+    def attempt(self) -> None:
+        self.attempts += 1
+        if self.attempts in self.failing:
+            raise ChannelError("kapso 503")
+
+    @override
+    async def send_image(self, to: str, image_url: str, caption: str | None = None) -> str:
+        self.attempt()
+        return await super().send_image(to, image_url, caption)
+
+    @override
+    async def send_text(self, to: str, text: str) -> str:
+        self.attempt()
+        return await super().send_text(to, text)
+
+
+async def test_a_send_that_fails_once_still_delivers_the_whole_post(
+    photos: InMemoryPhotos,
+) -> None:
+    store, channel = PostLifecycle(), FlakyChannel(failing=frozenset({3}))
+
+    [event] = await five_slides(photos, CountingImageGen(), channel, store=store)
+
+    assert isinstance(event, PostSent)
+    assert [caption for caption in captions(channel)][1:] == ["2/5", "3/5", "4/5", "5/5"]
+    assert [post.id for post in await store.pending(SENDER)] == [event.post_id]
+
+
+async def test_a_post_sent_in_part_says_how_much_arrived_and_cannot_be_approved(
+    photos: InMemoryPhotos,
+) -> None:
+    store, channel = PostLifecycle(), FlakyChannel(failing=frozenset({3, 4}))
+
+    [event] = await five_slides(photos, CountingImageGen(), channel, store=store)
+
+    assert isinstance(event, PostFailed) and event.half_sent
+    assert "2 of its 5 images reached the Owner" in event.note()
+    assert fallback(event) == messages_es.POST_INCOMPLETE
+    assert len(channel.images) == 2
+    assert await store.pending(SENDER) == []
+    assert await store.approve(SENDER, event.post_id) is None
+
+
+async def test_a_post_whose_text_never_arrived_is_incomplete_too(photos: InMemoryPhotos) -> None:
+    draft = PostCopy(caption="a" * (WHATSAPP_CAPTION_MAX + 1), hashtags=[])
+    channel, events = FlakyChannel(failing=frozenset({2, 3})), []
+    posts, background = maker(ScriptedModel(drafts={PostCopy: draft}), CountingImageGen(), photos)
+
+    await posts.create_post(
+        SENDER, {"brief": "m", "asset_ids": ["f1"], "style": "photos"}, channel, recorder(events)
+    )
+    await background.join()
+
+    [event] = events
+    assert isinstance(event, PostFailed) and event.half_sent
+    assert "Its 1 image(s) reached the Owner, but its text did not" in event.note()
+
+
+async def test_a_post_that_could_not_be_sent_at_all_says_so(photos: InMemoryPhotos) -> None:
+    channel = FlakyChannel(failing=frozenset({1, 2}))
+
+    [event] = await five_slides(photos, CountingImageGen(), channel)
+
+    assert isinstance(event, PostFailed) and event.reason == "delivery"
+    assert "could not be sent. As far as we know nothing reached the Owner." in event.note()
+
+
+async def test_a_revision_sent_in_part_says_the_old_post_is_back(photos: InMemoryPhotos) -> None:
+    store, events = PostLifecycle(), []
+    old = await sent_design(store, photos)
+    posts, background = maker(photos_model(), CountingImageGen(), photos, store=store)
+
+    await posts.revise_post(
+        SENDER,
+        {"post_id": "old", "change": "más corto", "part": "caption"},
+        FlakyChannel(failing=frozenset({2, 3})),
+        recorder(events),
+    )
+    await background.join()
+
+    assert await store.pending(SENDER) == [old]
+    assert fallback(events[0]) == messages_es.REVISION_INCOMPLETE
+
+
+async def test_a_post_that_arrived_whole_but_was_not_saved_is_not_called_incomplete(
+    photos: InMemoryPhotos,
+) -> None:
+    class Undeliverable(InMemoryPosts):
+        @override
+        async def deliver(self, *args: Any) -> bool:
+            raise SQLAlchemyError("boom")
+
+    [event] = await five_slides(
+        photos, CountingImageGen(), FakeChannel(), store=PostLifecycle(Undeliverable())
+    )
+
+    assert isinstance(event, PostFailed) and event.arrived_whole
+    assert "The Owner has all of it" in event.note()
+    assert fallback(event) == messages_es.POST_NOT_SAVED
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_while_a_post_is_arriving_subilo_does_not_publish_an_older_one(
+    photos: InMemoryPhotos, fails: bool
+) -> None:
+    store = PostLifecycle()
+    await store.add(Post("old", SENDER, [PostImage("/media/o.jpg", b"jpeg")], "Mesa"))
+    await store.note_reply(SENDER, "¿Lo subo?", "old")
+    meanwhile: list[tuple[str | None, str]] = []
+
+    class Impatient(FlakyChannel):
+        @override
+        async def send_image(self, to: str, image_url: str, caption: str | None = None) -> str:
+            for words in ("subilo", "sí"):
+                said = await store.approval_for(SENDER, words, attached=False, recent_photos=[])
+                meanwhile.append((said.post_id, said.reason))
+            return await super().send_image(to, image_url, caption)
+
+    failing = frozenset({2, 3}) if fails else frozenset()
+    await five_slides(photos, CountingImageGen(), Impatient(failing=failing), 2, store=store)
+
+    assert set(meanwhile) == {(None, "post_arriving")}
+    after = await store.approval_for(SENDER, "subilo", attached=False, recent_photos=[])
+    assert after.reason != "post_arriving"
+
+
+async def test_a_yes_before_the_message_about_the_new_post_does_not_publish_the_older_one(
+    photos: InMemoryPhotos,
+) -> None:
+    store = PostLifecycle()
+    await store.add(Post("old", SENDER, [PostImage("/media/o.jpg", b"jpeg")], "Mesa"))
+    await store.note_reply(SENDER, "¿Lo subo?", "old")
+    said: list[str | None] = []
+
+    async def owner_first(sender: str, event: Event, channel: object) -> None:
+        """The Owner's "sí" got the lock before this event's turn."""
+        approval = await store.approval_for(SENDER, "sí", attached=False, recent_photos=[])
+        said.append(approval.post_id)
+
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
+    posts, background = maker(model, CountingImageGen(), photos, store=store)
+    await posts.create_post(
+        SENDER, {"brief": "m", "asset_ids": ["f1"], "style": "design"}, FakeChannel(), owner_first
+    )
+    await background.join()
+
+    assert said == [None]
+
+
+async def test_a_failure_while_undoing_still_tells_the_owner_and_unblocks_approvals(
+    photos: InMemoryPhotos,
+) -> None:
+    class Undroppable(InMemoryPosts):
+        @override
+        async def drop(self, sender: str, post_id: str) -> None:
+            raise RuntimeError("bug")
+
+    store = PostLifecycle(Undroppable())
+    channel = FlakyChannel(failing=frozenset({2, 3}))
+
+    [event] = await five_slides(photos, CountingImageGen(), channel, store=store)
+
+    assert isinstance(event, PostFailed) and event.half_sent
+    said = await store.approval_for(SENDER, "subilo", attached=False, recent_photos=[])
+    assert said.reason != "post_arriving"

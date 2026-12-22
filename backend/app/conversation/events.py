@@ -23,6 +23,8 @@ class PostSent:
     photo_ids: tuple[str, ...]
     headlines: tuple[str, ...]  # one per slide of a design; empty for photos as they are
     text: str  # caption + hashtags, as the Owner received it
+    # Slides that couldn't be made: number and headline in the design as it was planned
+    missing_slides: tuple[tuple[int, str], ...] = ()
 
     def note(self) -> str:
         style = "photos as they are" if self.style == "photos" else "design"
@@ -33,11 +35,17 @@ class PostSent:
         if self.headlines:
             headlines = "; ".join(f'{n} "{h}"' for n, h in enumerate(self.headlines, start=1))
             lines.append(f"Slide headlines: {headlines}")
+        if self.missing_slides:
+            missing = "; ".join(f'slide {n} "{headline}"' for n, headline in self.missing_slides)
+            lines.append(
+                f"Could not be made and left out: {missing}. The slides above are the ones that "
+                "were sent, numbered again. Tell the Owner first which one is missing, then ask."
+            )
         lines.append(f'Text: "{self.text}"')
         return "\n".join(lines)
 
 
-PostFailure = Literal["deadline", "image_service", "renderer", "failed"]
+PostFailure = Literal["deadline", "image_service", "renderer", "delivery", "failed"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,14 +57,46 @@ class PostFailed:
     reason: PostFailure = "failed"
     images_sent: int = 0  # images that reached the Owner before the send failed
     replaces: str | None = None  # the post this was the new version of, now back as it was
+    image_count: int = 0  # images it had when the send started; 0 if it never got that far
+
+    @property
+    def half_sent(self) -> bool:
+        """The Owner has part of a post that can't be approved."""
+        return self.images_sent > 0
+
+    @property
+    def arrived_whole(self) -> bool:
+        """The Owner has all of it, and something after the send failed."""
+        return self.half_sent and self.images_sent == self.image_count and self.reason != "delivery"
 
     def note(self) -> str:
-        made = "took too long and was stopped" if self.reason == "deadline" else "could not be made"
-        reached = (
-            f"{self.images_sent} of its images already reached the Owner, the rest did not."
-            if self.images_sent
-            else "Nothing reached the Owner."
-        )
+        match self.reason:
+            case "deadline":
+                made = "took too long and was stopped"
+            case _ if self.arrived_whole:
+                made = "was made and arrived, but could not be saved"
+            case _ if self.half_sent:
+                made = "was made but did not arrive complete"
+            case "delivery":
+                made = "was made but could not be sent"
+            case _:
+                made = "could not be made"
+        if self.reason == "delivery" and not self.half_sent:
+            reached = "As far as we know nothing reached the Owner."
+        elif not self.half_sent:
+            reached = "Nothing reached the Owner."
+        elif self.images_sent < self.image_count:
+            reached = (
+                f"{self.images_sent} of its {self.image_count} images reached the Owner, the rest "
+                "did not. It can't be approved or published."
+            )
+        elif self.arrived_whole:
+            reached = "The Owner has all of it, but it can't be approved or published."
+        else:
+            reached = (
+                f"Its {self.images_sent} image(s) reached the Owner, but its text did not. It "
+                "can't be approved or published."
+            )
         note = (
             f"[post {self.post_id} failed] A {self.style} post from photos "
             f'{" ".join(self.photo_ids)} (brief "{self.brief}") {made}. {reached}'
@@ -414,7 +454,13 @@ def fallback(event: Event) -> str | None:
     """
     match event:
         case PostSent():
-            return messages_es.post_actions()
+            return messages_es.post_actions([n for n, _ in event.missing_slides])
+        case PostFailed(replaces=None) if event.arrived_whole:
+            return messages_es.POST_NOT_SAVED
+        case PostFailed(replaces=str()) if event.half_sent and not event.arrived_whole:
+            return messages_es.REVISION_INCOMPLETE
+        case PostFailed(replaces=None) if event.half_sent:
+            return messages_es.POST_INCOMPLETE
         case PostFailed(replaces=str()):
             return messages_es.REVISION_FAILED
         case PostFailed(reason="deadline"):

@@ -18,6 +18,8 @@ module holds only:
 - labels, not conversation: `carousel_slide`.
 """
 
+from collections.abc import Sequence
+
 STALE_BUTTON = "Ese botón ya no está activo 🙂"
 UNSUPPORTED_MEDIA = (
     "Por ahora solo entiendo texto, audios, fotos y videos 🙏 ¿Me lo escribís o me mandás un audio?"
@@ -50,6 +52,14 @@ REVISION_IN_PROGRESS = (
     "Estoy terminando la versión nueva de ese post ⏳ Apenas te llegue, la aprobás."
 )
 REVISION_FAILED = "Uy, no me salió el cambio 🙈 El post sigue como estaba. ¿Probamos de nuevo?"
+POST_INCOMPLETE = "Uy, el post no te llegó completo 🙈 Así no lo puedo publicar. ¿Lo armo de nuevo?"
+POST_NOT_SAVED = (
+    "Uy, se me trabó algo al final y ese post no lo puedo publicar 🙈 ¿Lo armo de nuevo?"
+)
+REVISION_INCOMPLETE = (
+    "Uy, la versión nueva no te llegó completa 🙈 El post anterior sigue como estaba. "
+    "¿Probamos de nuevo?"
+)
 PUBLISHING = "¡Dale, lo subo! ⏳"
 NOTED = "Anotado ✍️"
 POST_CHANGE_PROMPT = (
@@ -171,6 +181,12 @@ def brand_summary(business_name: str, summary: str) -> str:
     return f"Esto es lo que entendí de *{business_name}* 👇\n\n{summary}\n\n¿Es así?"
 
 
-def post_actions() -> str:
+def post_actions(missing_slides: Sequence[int] = ()) -> str:
     """The post's buttons message when the model's own follow-up (#31) is not available."""
-    return "👆 ¿Lo subo así o le cambio algo?"
+    question = "¿Lo subo así o le cambio algo?"
+    if not missing_slides:
+        return f"👆 {question}"
+    *others, last = [str(number) for number in missing_slides]
+    which = f"los slides {', '.join(others)} y {last}" if others else f"el slide {last}"
+    left_out, pronoun = ("No me salieron", "ellos") if others else ("No me salió", "ese")
+    return f"👆 {left_out} {which}, así que va sin {pronoun}. {question}"

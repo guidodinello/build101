@@ -22,7 +22,7 @@ from pathlib import Path
 from pydantic import BaseModel, TypeAdapter
 
 from app.agents.schemas import BrandBrain
-from app.carousel.generator import CarouselGenerator
+from app.carousel.generator import CarouselGenerator, keep_generated
 from app.config import get_settings
 from app.imagegen.factory import build_image_gen
 from app.llm.client import GeminiChat
@@ -72,6 +72,8 @@ async def run_case(
     )
     scenes = await generator.generate(copy, brief, references, per_slide)
     generated = time.perf_counter()
+    kept = keep_generated(copy, brief, scenes, per_slide)
+    copy, brief, scenes, per_slide = kept.copy, kept.brief, kept.scenes, kept.slide_references
     rendered = await render_slides(renderer, copy, brief, scenes, brand, None)
     out.mkdir(parents=True, exist_ok=True)
     for n, slide in enumerate(rendered, start=1):
@@ -97,6 +99,7 @@ async def run_case(
         "id": case.id,
         "family": brief.family,
         "slides": len(rendered),
+        "missing": kept.missing,
         "revised": revision is not None,
         "new_scenes": revision.new_scenes if revision else [],
         "seconds": {

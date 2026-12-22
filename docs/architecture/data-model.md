@@ -58,7 +58,7 @@ create table businesses (
   conversation_state jsonb not null default '{}',    -- {"awaiting": "post_feedback", "post_id": "..."}; the onboarding keys ("awaiting": "brand_correction", "resume_state") are written only by backend/app/onboarding/state.py
   conversation_summary text,                         -- the orchestrator's summary of the steps compacted out of conversation_steps (ADR 0030, migration 0003)
   channel            text not null default 'whatsapp',
-  approval_context   jsonb,                          -- what "sí" and "la segunda" refer to: {listed, offered} (#181, migration 0012)
+  approval_context   jsonb,                          -- what "sí" and "la segunda" refer to: {listed, offered, incomplete_at} (#181, migration 0012)
   last_inbound_at    timestamptz,                    -- when the Owner last wrote: free-form WhatsApp messages only within 24 h of it (#204, migration 0011)
   plan               text not null default 'free',   -- future billing
   monthly_post_quota int  not null default 30,       -- future billing, not enforced

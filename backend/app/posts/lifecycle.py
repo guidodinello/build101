@@ -28,7 +28,7 @@ from datetime import UTC, datetime
 from typing import Any, Unpack
 
 from app.conversation.approval import YES_EMOJI, Approval, Offer, decide, publish_offer
-from app.conversation.photos import Photo
+from app.conversation.photos import Photo, local_now
 
 from .approval_context import (
     ApprovalContext,
@@ -87,6 +87,9 @@ class PostLifecycle:
         self._store = store or InMemoryPosts()
         # What the Owner was last shown or asked, which decides what "sí" or "la segunda" means.
         self._contexts = contexts or InMemoryApprovalContexts()
+        # The posts arriving right now, as (sender, post id). In memory: a restart cuts that send
+        # off too.
+        self._arriving: set[tuple[str, str]] = set()
 
     # Reading
 
@@ -301,6 +304,8 @@ class PostLifecycle:
             has_photos=attached or bool(photos_after(recent_photos, pending)),
             offered=context.offered,
             revising=frozenset(post.id for post in posts if post.status == "revising"),
+            arriving=any(to == sender for to, _ in self._arriving),
+            incomplete=after_incomplete(context, pending),
         )
         await self._save(sender, context, replace(context, listed=tuple(listed or ())))
         return approval
@@ -308,16 +313,37 @@ class PostLifecycle:
     async def note_reply(self, sender: str, text: str, post_id: str | None = None) -> None:
         """Remember which post the reply asked to publish, so the next "sí" approves it.
 
-        `post_id` is the post an event was about; otherwise it is the only pending post.
+        `post_id` is the post the reply is about; otherwise it is the only pending post, unless
+        the question may be about a newer one that arrived incomplete.
         """
-        pending = [post.id for post in await self.pending(sender)]
-        target = post_id or (pending[0] if len(pending) == 1 else None)
+        posts = await self.pending(sender)
+        pending = [post.id for post in posts]
+        context = await self._contexts.get(sender)
+        target = post_id
+        if target is None and len(posts) == 1 and not after_incomplete(context, posts):
+            target = posts[0].id
         offer = publish_offer(text)
         offered = None
         if target in pending and offer != "none":
             offered = Offer(target, later=offer == "approve_later")
+        incomplete_at = None if offered else context.incomplete_at
+        await self._save(
+            sender, context, replace(context, offered=offered, incomplete_at=incomplete_at)
+        )
+
+    async def note_incomplete(self, sender: str) -> None:
+        """Part of a post reached the Owner: "subilo" may mean that one, which can't be approved,
+        so no older post is approved by it until a reply asks about that post."""
         context = await self._contexts.get(sender)
-        await self._save(sender, context, replace(context, offered=offered))
+        await self._save(sender, context, ApprovalContext(incomplete_at=local_now()))
+
+    def begin_arriving(self, sender: str, post_id: str) -> None:
+        """A post's images start going out: until the Owner is told about it, their "subilo" may
+        mean a post that can't be approved yet."""
+        self._arriving.add((sender, post_id))
+
+    def end_arriving(self, sender: str, post_id: str) -> None:
+        self._arriving.discard((sender, post_id))
 
     async def note_sent(self, sender: str, message_id: str) -> None:
         """Bind the publish question to the exact WhatsApp message that was delivered."""
@@ -356,6 +382,13 @@ class PostLifecycle:
         ):
             return Approval()
         return Approval(post_id=offer.post_id, source="reaction")
+
+
+def after_incomplete(context: ApprovalContext, pending: list[Post]) -> bool:
+    """A post arrived incomplete after every pending one, and the Owner wasn't asked since."""
+    return context.incomplete_at is not None and all(
+        post.created_at <= context.incomplete_at for post in pending
+    )
 
 
 def photos_after(photos: list[Photo], pending: list[Post]) -> list[Photo]:

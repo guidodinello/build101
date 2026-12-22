@@ -415,7 +415,9 @@ class CarouselGenerator:
     async def generate(self, copy: CarouselCopy, brief: CarouselBrief,
                        references: list[bytes]) -> list[GeneratedSlide]: ...
         # cover first, the others in parallel anchored on it; each resized with to_post_image,
-        # text-checked, regenerated once on mismatch (kept and flagged if it still fails)
+        # text-checked, regenerated once on mismatch (kept and flagged if it still fails).
+        # Can return fewer slides than the copy has: one that fails its last try is left out, and
+        # keep_generated(copy, brief, scenes) numbers the rest again (#214)
     async def redo(self, copy: CarouselCopy, brief: CarouselBrief, references: list[bytes],
                    slides: list[GeneratedSlide], indexes: list[int]) -> list[GeneratedSlide]: ...
         # anchored on the current cover; a redo of the cover anchors on slide 2
