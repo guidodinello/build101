@@ -157,7 +157,7 @@ class PostStore(Protocol):
         ...
 
     async def photos(self, post: Post) -> list[Photo]:
-        """The photos it was made from. None if they weren't all kept."""
+        """The photos it was made from; empty if they weren't all kept."""
         ...
 
 

@@ -44,7 +44,7 @@ Limits we design around. They are WhatsApp's own limits (Meta's Cloud API), so w
 - **Webhook headers:** `X-Webhook-Event` (`whatsapp.message.received`), `X-Webhook-Signature` (hex HMAC-SHA256 of the raw body with the webhook secret), `X-Idempotency-Key`, `X-Webhook-Payload-Version: v2`. Kapso expects `200` within 10 s and retries about twice. Batching is off.
 - **Payload v2 is not Meta's `entry/changes` envelope.** Top level: `message`, `conversation`, `phone_number_id`. `message` has Meta-style fields (`id` = `wamid...`, `from`, `type`, `timestamp`, `text.body` / `interactive` / `image` / `audio`) plus `message.kapso{...}`. `kapso.content` repeats the last text of the conversation, so it is never used as the message text.
 - **Button tap:** `type: "interactive"`, `interactive: {type: "button_reply", button_reply: {id, title}}`; our own ids (`post_approve:<uuid>`) come back intact.
-- **Reaction:** `type: "reaction"`, `reaction: {message_id, emoji}` ([Kapso message events](https://docs.kapso.ai/docs/platform/webhooks/message-events.md)). It is normalized with both values and marked read without the typing indicator. Reactions are silent except a 👍 or ✅ targeting the exact delivered `¿Lo subo?` message, which approves and starts publishing that Post through the same code-enforced Approval guard. Other reactions never call the model or interrupt photo-batch handling.
+- **Reaction:** `type: "reaction"`, `reaction: {message_id, emoji}` ([Kapso message events](https://docs.kapso.ai/docs/platform/webhooks/message-events.md)). It is normalized with both values and marked read without the typing indicator. Reactions are silent except a 👍 or ✅ targeting the exact delivered `¿Lo subo?` message, which approves and starts publishing that Post through the same code-enforced Approval guard. If the database fails on a yes emoji, the Owner is asked to try again, so an Approval is never lost in silence. Other reactions never call the model or interrupt photo-batch handling.
 - **Image:** `image{id, link, mime_type, sha256, url}`, `kapso.media_url` and `kapso.media_data{content_type, byte_size, filename}`. The caption is **not** in `image.caption` but in `kapso.message_type_data.caption`; the parser reads Meta's field first and falls back to Kapso's.
 - **Audio (voice note):** `audio{id, link, mime_type, sha256, url, voice}` with `mime_type: "audio/ogg; codecs=opus"` (`kapso.media_data.content_type` says `audio/ogg`; we keep the first), plus `kapso.transcript.text`, already transcribed in the first webhook.
 - **Media download:** `GET kapso.media_url` with `X-API-Key` returned `200` with the bytes. `ChannelPort.download_media(media_id)` uses the documented two steps instead ([Receiving](#receiving)), confirmed live for a photo and a voice note; `media_url` stays on `InboundMessage` as a fallback. The download URL carries a signed `token` query param: `app/log_redaction.py` redacts it (and `key`) from the `httpx` INFO log lines, wired in `app/main.py`; `httpx` stays at INFO so Gemini/Kapso status codes remain visible.
@@ -184,7 +184,7 @@ POST /v1/posts
 {
   "content": "<caption + hashtags>",
   "mediaItems": [{"type": "image", "url": "https://<backend>/media/<token-1>.jpg"},
-                 {"type": "image", "url": "...-s2.jpg"}, ...],
+                 {"type": "image", "url": "https://<backend>/media/<token-2>.jpg"}, ...],
   "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>",
                  "platformSpecificData": {"isAiGenerated": true}}],  # designed Posts only (ADR 0037)
   "publishNow": true

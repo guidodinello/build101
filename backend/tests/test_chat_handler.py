@@ -237,6 +237,28 @@ async def test_yes_reaction_to_the_exact_publish_question_starts_publish() -> No
     await background.join()
 
 
+@pytest.mark.parametrize(
+    ("emoji", "sent"), [("👍", [(SENDER, messages_es.REPLY_FAILED)]), ("❤️", [])]
+)
+async def test_a_yes_reaction_the_database_lost_is_not_silent(
+    monkeypatch: pytest.MonkeyPatch, emoji: str, sent: list[tuple[str, str]]
+) -> None:
+    channel = FakeChannel()
+    chat, _ = build(ScriptedModel())
+
+    async def database_down(*_: object) -> None:
+        raise SQLAlchemyError("down")
+
+    monkeypatch.setattr(chat.lifecycle, "reaction_approval", database_down)
+    reaction = message(
+        "text", kind="reaction", reaction_emoji=emoji, reaction_message_id="wamid.OUT"
+    )
+
+    await chat.handler.handle(reaction, channel)
+
+    assert channel.sent == sent
+
+
 async def test_second_turn_resends_history_with_thought_steps() -> None:
     model, channel = ScriptedModel(), FakeChannel()
     chat, _ = build(model)

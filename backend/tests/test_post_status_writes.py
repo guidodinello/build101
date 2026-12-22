@@ -45,9 +45,16 @@ def move_uses(path: Path) -> list[int]:
     return [
         node.lineno
         for node in ast.walk(ast.parse(path.read_text()))
-        if isinstance(node, ast.Attribute)
-        and (node.attr == "move" or (node.attr == "deliver" and "store" in ast.unparse(node.value)))
+        if isinstance(node, ast.Attribute) and (node.attr == "move" or is_store_deliver(node))
     ]
+
+
+def is_store_deliver(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and node.attr == "deliver"
+        and "store" in ast.unparse(node.value)
+    )
 
 
 def row_uses(path: Path) -> list[int]:
@@ -92,3 +99,4 @@ def test_no_module_but_the_database_store_uses_the_posts_model() -> None:
 def test_the_scans_see_the_writes_they_allow() -> None:
     assert status_writes(STORE), "the scan would pass on any module if it saw no writes"
     assert move_uses(LIFECYCLE), "the scan would pass on any module if it saw no moves"
+    assert any(map(is_store_deliver, ast.walk(ast.parse(LIFECYCLE.read_text()))))

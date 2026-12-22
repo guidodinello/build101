@@ -155,7 +155,6 @@ class DbPosts(PostStore):
         }
         if kept := _asset_ids(self._unkept.get(post_id, [])):
             values["candidate_asset_ids"] = kept
-            del self._unkept[post_id]
         async with self._sessions() as db:
             delivered = await db.scalar(
                 update(PostRow)
@@ -182,6 +181,8 @@ class DbPosts(PostStore):
                 .execution_options(synchronize_session=False)
             )
             await db.commit()
+        if kept:  # only now that the row has them
+            self._unkept.pop(post_id, None)
         if retired is None and replaces:  # it may be a video, which isn't in the database
             retired = await self._videos.move(
                 sender, replaces, retirable, "replaced", before_revision=None

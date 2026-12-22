@@ -6,6 +6,7 @@ from app.copy import messages_es
 from app.db.session import DB_ERRORS
 from app.llm.ledger import scoped
 
+from .approval import YES_EMOJI
 from .button_router import ButtonRouter
 from .events import (
     AudioTooLong,
@@ -57,10 +58,12 @@ class ChatHandler:
                             channel,
                         )
                     except DB_ERRORS:
-                        # Silent like any other reaction: most of them ask for nothing.
                         logger.warning(
                             "reaction failed for %s", mask(message.sender), exc_info=True
                         )
+                        # It may have been the Owner's Approval. Any other emoji asks for nothing.
+                        if message.reaction_emoji in YES_EMOJI:
+                            await channel.send_text(message.sender, messages_es.REPLY_FAILED)
                 return
             case "album":
                 return

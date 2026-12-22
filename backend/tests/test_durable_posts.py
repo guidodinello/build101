@@ -332,6 +332,22 @@ async def test_a_post_from_a_photo_not_yet_a_brand_asset_can_still_be_changed(
     assert await after.photos(early) == []
 
 
+async def test_a_delivery_that_fails_does_not_forget_the_photos(sessions: Sessions) -> None:
+    business_id = await add_business(sessions)
+    storage = FakeStorage()
+    [photo] = (await add_photos(sessions, storage, business_id, 1)).recent(SENDER)
+    asset_id, photo.asset_id = photo.asset_id, None
+    lifecycle = boot(sessions, storage)
+    post = new_post(source_photos=[photo])  # not being generated, so it can't be delivered
+    await lifecycle.add(post)
+    photo.asset_id = asset_id
+
+    with pytest.raises(LookupError):
+        await lifecycle.deliver(SENDER, post.id)
+
+    assert await lifecycle.photos(post) == [photo]
+
+
 async def test_a_deleted_source_photo_still_allows_a_new_caption(sessions: Sessions) -> None:
     business_id = await add_business(sessions)
     storage = FakeStorage()
