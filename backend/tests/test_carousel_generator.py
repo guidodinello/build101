@@ -314,3 +314,21 @@ async def test_redo_of_a_panorama_regenerates_the_whole_scene(
 
     assert [call.aspect_ratio for call in image_gen.calls] == ["4:1"]
     assert all(new.image != old.image for new, old in zip(redone, current, strict=True))
+
+
+async def test_a_corrupt_image_only_loses_its_own_slide(
+    carousel_spec: tuple[CarouselCopy, CarouselBrief],
+) -> None:
+    class Corrupt(FakeImageGen):
+        async def generate(self, prompt: str, *args: Any, **kwargs: Any) -> GeneratedImage:
+            image = await FakeImageGen.generate(self, prompt, *args, **kwargs)
+            broken = "Photo 3 of" in prompt
+            return image.model_copy(update={"data": b"not an image"}) if broken else image
+
+    copy, brief = carousel_spec
+    attempts: Counter[int] = Counter()
+
+    slides = await CarouselGenerator(Corrupt()).generate(copy, brief, REFERENCES, attempts=attempts)
+
+    assert [slide.index for slide in slides] == [1, 2, 4]
+    assert attempts[3] == 2

@@ -22,7 +22,6 @@ from app.conversation.events import Event, Notify, PostFailed, PostFailure, Post
 from app.conversation.outbound import WHATSAPP_CAPTION_MAX
 from app.conversation.photos import InMemoryPhotos, Photo, local_now
 from app.copy import messages_es
-from app.db.session import DB_ERRORS
 from app.imagegen.base import ImageGenError, ImageGenPort
 from app.knowledge.base import BusinessKnowledge, CatalogItem, Knowledge
 from app.llm.client import LLMError
@@ -379,14 +378,14 @@ class PostMaker:
     async def _undo(self, sender: str, post_id: str, replaces: str | None) -> bool:
         """Forget the failed Post and unlock the one it was to replace: True if it was locked.
 
-        The database may be what failed, and the Owner must hear about it either way.
+        The database may be what failed, and the Owner must hear about it whatever goes wrong here.
         `DbPosts.recover` settles what this couldn't.
         """
         try:
             await self._posts.drop(sender, post_id)
             return bool(replaces) and await self._posts.cancel_revision(sender, replaces)
-        except DB_ERRORS:
-            logger.warning("undoing post %s failed", post_id, exc_info=True)
+        except Exception:
+            logger.exception("undoing post %s failed", post_id)
             return False
 
     def _give_back_design(self, sender: str, day: date) -> None:

@@ -1694,3 +1694,21 @@ async def test_a_yes_before_the_message_about_the_new_post_does_not_publish_the_
     await background.join()
 
     assert said == [None]
+
+
+async def test_a_failure_while_undoing_still_tells_the_owner_and_unblocks_approvals(
+    photos: InMemoryPhotos,
+) -> None:
+    class Undroppable(InMemoryPosts):
+        @override
+        async def drop(self, sender: str, post_id: str) -> None:
+            raise RuntimeError("bug")
+
+    store = PostLifecycle(Undroppable())
+    channel = FlakyChannel(failing=frozenset({2, 3}))
+
+    [event] = await five_slides(photos, CountingImageGen(), channel, store=store)
+
+    assert isinstance(event, PostFailed) and event.half_sent
+    said = await store.approval_for(SENDER, "subilo", attached=False, recent_photos=[])
+    assert said.reason != "post_arriving"

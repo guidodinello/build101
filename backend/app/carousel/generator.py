@@ -5,6 +5,7 @@ from collections.abc import Coroutine, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from PIL import Image
 from pydantic import BaseModel
 
 from app.imagegen.base import (
@@ -227,9 +228,13 @@ class CarouselGenerator:
             generated, prompt = await self._generate(
                 prompt, references, style_image, index, attempts
             )
+        try:
+            image = await decode(to_post_image, generated.data)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise ImageGenNoImage(f"the image can't be read: {exc}") from exc
         return GeneratedSlide(
             index=index,
-            image=await decode(to_post_image, generated.data),
+            image=image,
             prompt=prompt,
             provider=generated.provider,
             model=generated.model,
@@ -245,7 +250,7 @@ class CarouselGenerator:
         attempts: Counter[int],
     ) -> list[GeneratedSlide]:
         count = len(copy.slides)
-        # One image call for every slide, counted on the cover
+        # The one image call that covers all the slides counts as the cover's
         generated, prompt = await self._generate(
             build_panorama_prompt(brief, copy),
             references,

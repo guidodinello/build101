@@ -1279,9 +1279,14 @@ async def test_a_half_sent_post_never_turns_the_next_yes_into_an_older_posts_app
     channel = FakeChannel()
     chat, _ = build(model)
     await chat.lifecycle.add(Post("old", SENDER, [PostImage("/media/o.jpg", b"jpeg")], "Mesa"))
+    await chat.lifecycle.note_reply(SENDER, "¡Listo! ¿Lo subo?", "old")
+    await chat.lifecycle.note_sent(SENDER, "wamid.BEFORE")
 
     await chat.notify(SENDER, HALF_SENT, channel)
 
+    for message_id in ("wamid.BEFORE", "wamid.OUT"):  # the old question, and this message
+        reacted = await chat.lifecycle.reaction_approval(SENDER, "👍", message_id, [])
+        assert reacted.post_id is None
     assert len(channel.sent) == 1
     assert channel.buttons == []
     for words in ("sí", "subilo"):
