@@ -317,6 +317,7 @@ Per-Business platform costs at pilot scale:
 - **Recommendation**: First verify whether Zernio can delete a published Instagram Post on an Instagram Login connection. Only then add delete to `PublisherPort` and a confirmed "borralo" intent. Otherwise, reply with step-by-step instructions to delete it in the app.
 - **Impact**: Trust and a safety net for a fear-driven persona.
 - **Verifier note**: The Meta blog (checked) says the media deleting API "is available through the Instagram API with Facebook Login". Neitor uses Instagram Login for its own app and Zernio for publishing, so the Graph route is not available as built, and Zernio's docs don't say whether deleting a published Post is supported. Feasibility is unverified; the low confidence is warranted.
+- **Status (2026-12-22)**: open. Zernio can't do it: unpublishing is "Not supported on Instagram, TikTok, or Snapchat" ([Zernio docs](https://docs.zernio.com/posts/unpublish-post), read 2026-12-22). What remains is the fallback above: explain in the chat how to delete the Post in the Instagram app.
 
 ### PRD-23: New: let staff send photos and Voice notes for the Owner to approve
 

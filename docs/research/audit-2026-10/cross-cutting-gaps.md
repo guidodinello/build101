@@ -172,6 +172,7 @@ Caveat from verification (GAP-1): spec v1.295.0 still tags Messages, Comments, R
 - **Impact**: Cuts legal and trust risk for pilot Owners at near-zero cost, and turns the "fake" fear into a visible setting the Owner controls.
 - **Verifier note**: Partly true. Nothing persists whether an image is AI or an Owner photo (Posts are kept in `InMemoryPosts`), and the Ley 17.250 citation is accurate. But ambient staging is standard in furniture advertising, and every Post is reviewed and approved by the Owner ([ADR 0007](../../decisions/0007-approve-every-post.md)), who is the advertiser. The real legal risk is distortion of the product, which is AIQ-2, not the absence of a disclosure. Monitoring `isAiGenerated` is unlikely to be useful: Slides are re-rendered to JPEG by Takumi, which probably drops the C2PA/IPTC markers Meta uses to apply its label, and the field is read only through external-post sync. A modest trust and UX addition, not a medium legal gap.
 - **Related**: [AIQ-2](ai-quality.md).
+- **Status (2026-12-22)**: open. Veo Reels carry Instagram's AI label; designed Posts don't. Whether they should is tracked in [#328](https://github.com/guidodinello/build101/issues/328).
 
 ### GAP-7: Calls to action point nowhere, and there is no way to measure inquiries; add a tracked link-in-bio page
 
