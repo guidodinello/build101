@@ -164,7 +164,8 @@ POST /v1/posts
 {
   "content": "<caption + hashtags>",
   "mediaItems": [{"type": "image", "url": "https://<supabase>/storage/v1/object/public/renders/<id>.jpg"}],
-  "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>"}],
+  "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>",
+                 "platformSpecificData": {"isAiGenerated": true}}],  # designed Posts only (ADR 0037)
   "publishNow": true
   // or: "scheduledFor": "2026-10-21T19:00:00", "timezone": "America/Montevideo"
 }
@@ -184,7 +185,8 @@ POST /v1/posts
   "content": "<caption + hashtags>",
   "mediaItems": [{"type": "image", "url": "https://<supabase>/storage/v1/object/public/renders/<business_id>/<post_id>-r<rev>-s1.jpg"},
                  {"type": "image", "url": "...-s2.jpg"}, ...],
-  "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>"}],
+  "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>",
+                 "platformSpecificData": {"isAiGenerated": true}}],  # designed Posts only (ADR 0037)
   "publishNow": true
 }
 ```
