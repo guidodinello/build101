@@ -13,6 +13,7 @@ from app.channels.base import Button, ChannelError, InboundMessage
 from app.channels.inbound import EchoHandler
 from app.channels.kapso_webhook import parse_message
 from app.config import Settings
+from app.conversation.approval import Approval
 from app.conversation.chat import ChatHandler
 from app.conversation.events import (
     ActionFailed,
@@ -1288,3 +1289,37 @@ async def test_a_half_sent_post_never_turns_the_next_yes_into_an_older_posts_app
             SENDER, words, attached=False, recent_photos=[]
         )
         assert approval.post_id is None
+
+
+async def test_praise_after_a_half_sent_post_cannot_lead_to_publishing_the_older_one() -> None:
+    model = ScriptedModel(
+        replies=[
+            text_reply("Llegaron 2 de 5. ¿Lo armo de nuevo?"),
+            text_reply("¡Qué bueno! ¿Lo subo?"),
+            text_reply("Ese llegó incompleto. Queda el de la mesa. ¿Lo subo?"),
+        ]
+    )
+    channel = FakeChannel()
+    chat, _ = build(model)
+    await chat.lifecycle.add(Post("old", SENDER, [PostImage("/media/o.jpg", b"jpeg")], "Mesa"))
+
+    async def approval() -> Approval:
+        return await chat.lifecycle.approval_for(SENDER, "sí", attached=False, recent_photos=[])
+
+    await chat.notify(SENDER, HALF_SENT, channel)
+    await chat.handler.handle(message("text", text="me encanta", message_id="wamid.1"), channel)
+    assert (await approval()).post_id is None
+
+    await chat.handler.handle(message("text", text="sí", message_id="wamid.2"), channel)
+    assert (await approval()).post_id == "old"  # now the question was about that one
+
+
+async def test_a_first_image_whose_send_failed_may_have_arrived() -> None:
+    chat, _ = build(ScriptedModel(fail=True))
+    await chat.lifecycle.add(Post("old", SENDER, [PostImage("/media/o.jpg", b"jpeg")], "Mesa"))
+
+    unsure = PostFailed(POST_ID, "design", ("f1",), "mesa", "delivery", image_count=5)
+    await chat.notify(SENDER, unsure, FakeChannel())
+
+    said = await chat.lifecycle.approval_for(SENDER, "subilo", attached=False, recent_photos=[])
+    assert said.reason == "incomplete_post_sent"

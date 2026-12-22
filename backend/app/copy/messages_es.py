@@ -53,6 +53,9 @@ REVISION_IN_PROGRESS = (
 )
 REVISION_FAILED = "Uy, no me salió el cambio 🙈 El post sigue como estaba. ¿Probamos de nuevo?"
 POST_INCOMPLETE = "Uy, el post no te llegó completo 🙈 Así no lo puedo publicar. ¿Lo armo de nuevo?"
+POST_NOT_SAVED = (
+    "Uy, se me trabó algo al final y ese post no lo puedo publicar 🙈 ¿Lo armo de nuevo?"
+)
 REVISION_INCOMPLETE = (
     "Uy, la versión nueva no te llegó completa 🙈 El post anterior sigue como estaba. "
     "¿Probamos de nuevo?"

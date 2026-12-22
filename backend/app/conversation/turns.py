@@ -162,7 +162,10 @@ class Turns:
             if reply is None:
                 return messages_es.REPLY_FAILED
             steps.append(user_step(interrupted_note(reply)))
-        await self._remember(sender, past, [turn.stored, *steps], reply, offered=None)
+        # Told that "subilo" was unclear, the model asks about the older post: that one is offered
+        asked = approval.pending if approval.reason == "incomplete_post_sent" else []
+        offered = asked[0]["post_id"] if asked else None
+        await self._remember(sender, past, [turn.stored, *steps], reply, offered)
         return reply
 
     async def note_sent(self, sender: str, message_id: str) -> None:
@@ -441,8 +444,9 @@ def interrupted_note(told: str) -> str:
 
 
 def incomplete_post(event: Event) -> bool:
-    """The event is about a post the Owner has only in part."""
-    return isinstance(event, PostFailed) and event.half_sent
+    """The event is about a post the Owner has, or may have, only in part: a send that failed
+    may still have arrived."""
+    return isinstance(event, PostFailed) and (event.half_sent or event.reason == "delivery")
 
 
 def offered_post(event: Event) -> str | None:

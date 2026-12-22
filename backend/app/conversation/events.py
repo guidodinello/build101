@@ -64,27 +64,38 @@ class PostFailed:
         """The Owner has part of a post that can't be approved."""
         return self.images_sent > 0
 
+    @property
+    def arrived_whole(self) -> bool:
+        """The Owner has all of it, and something after the send failed."""
+        return self.half_sent and self.images_sent == self.image_count and self.reason != "delivery"
+
     def note(self) -> str:
         match self.reason:
             case "deadline":
                 made = "took too long and was stopped"
+            case _ if self.arrived_whole:
+                made = "was made and arrived, but could not be saved"
             case _ if self.half_sent:
                 made = "was made but did not arrive complete"
             case "delivery":
                 made = "was made but could not be sent"
             case _:
                 made = "could not be made"
-        if not self.half_sent:
+        if self.reason == "delivery" and not self.half_sent:
+            reached = "As far as we know nothing reached the Owner."
+        elif not self.half_sent:
             reached = "Nothing reached the Owner."
         elif self.images_sent < self.image_count:
             reached = (
                 f"{self.images_sent} of its {self.image_count} images reached the Owner, the rest "
                 "did not. It can't be approved or published."
             )
+        elif self.arrived_whole:
+            reached = "The Owner has all of it, but it can't be approved or published."
         else:
             reached = (
-                f"Its {self.images_sent} image(s) reached the Owner, but the post could not be "
-                "finished. It can't be approved or published."
+                f"Its {self.images_sent} image(s) reached the Owner, but its text did not. It "
+                "can't be approved or published."
             )
         note = (
             f"[post {self.post_id} failed] A {self.style} post from photos "
@@ -444,9 +455,11 @@ def fallback(event: Event) -> str | None:
     match event:
         case PostSent():
             return messages_es.post_actions([n for n, _ in event.missing_slides])
-        case PostFailed(replaces=str()) if event.half_sent:
+        case PostFailed(replaces=None) if event.arrived_whole:
+            return messages_es.POST_NOT_SAVED
+        case PostFailed(replaces=str()) if event.half_sent and not event.arrived_whole:
             return messages_es.REVISION_INCOMPLETE
-        case PostFailed() if event.half_sent:
+        case PostFailed(replaces=None) if event.half_sent:
             return messages_es.POST_INCOMPLETE
         case PostFailed(replaces=str()):
             return messages_es.REVISION_FAILED

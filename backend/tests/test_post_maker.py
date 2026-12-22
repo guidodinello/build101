@@ -8,6 +8,7 @@ from typing import Any, override
 import httpx
 import pytest
 from PIL import Image
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.agents.schemas import BrandBrain
 from app.background import BackgroundWork
@@ -1601,7 +1602,7 @@ async def test_a_post_whose_text_never_arrived_is_incomplete_too(photos: InMemor
 
     [event] = events
     assert isinstance(event, PostFailed) and event.half_sent
-    assert "Its 1 image(s) reached the Owner, but the post could not be finished" in event.note()
+    assert "Its 1 image(s) reached the Owner, but its text did not" in event.note()
 
 
 async def test_a_post_that_could_not_be_sent_at_all_says_so(photos: InMemoryPhotos) -> None:
@@ -1610,7 +1611,7 @@ async def test_a_post_that_could_not_be_sent_at_all_says_so(photos: InMemoryPhot
     [event] = await five_slides(photos, CountingImageGen(), channel)
 
     assert isinstance(event, PostFailed) and event.reason == "delivery"
-    assert "could not be sent. Nothing reached the Owner." in event.note()
+    assert "could not be sent. As far as we know nothing reached the Owner." in event.note()
 
 
 async def test_a_revision_sent_in_part_says_the_old_post_is_back(photos: InMemoryPhotos) -> None:
@@ -1628,3 +1629,45 @@ async def test_a_revision_sent_in_part_says_the_old_post_is_back(photos: InMemor
 
     assert await store.pending(SENDER) == [old]
     assert fallback(events[0]) == messages_es.REVISION_INCOMPLETE
+
+
+async def test_a_post_that_arrived_whole_but_was_not_saved_is_not_called_incomplete(
+    photos: InMemoryPhotos,
+) -> None:
+    class Undeliverable(InMemoryPosts):
+        @override
+        async def deliver(self, *args: Any) -> bool:
+            raise SQLAlchemyError("boom")
+
+    [event] = await five_slides(
+        photos, CountingImageGen(), FakeChannel(), store=PostLifecycle(Undeliverable())
+    )
+
+    assert isinstance(event, PostFailed) and event.arrived_whole
+    assert "The Owner has all of it" in event.note()
+    assert fallback(event) == messages_es.POST_NOT_SAVED
+
+
+@pytest.mark.parametrize("fails", [False, True])
+async def test_while_a_post_is_arriving_subilo_does_not_publish_an_older_one(
+    photos: InMemoryPhotos, fails: bool
+) -> None:
+    store = PostLifecycle()
+    await store.add(Post("old", SENDER, [PostImage("/media/o.jpg", b"jpeg")], "Mesa"))
+    await store.note_reply(SENDER, "¿Lo subo?", "old")
+    meanwhile: list[tuple[str | None, str]] = []
+
+    class Impatient(FlakyChannel):
+        @override
+        async def send_image(self, to: str, image_url: str, caption: str | None = None) -> str:
+            for words in ("subilo", "sí"):
+                said = await store.approval_for(SENDER, words, attached=False, recent_photos=[])
+                meanwhile.append((said.post_id, said.reason))
+            return await super().send_image(to, image_url, caption)
+
+    failing = frozenset({2, 3}) if fails else frozenset()
+    await five_slides(photos, CountingImageGen(), Impatient(failing=failing), 2, store=store)
+
+    assert set(meanwhile) == {(None, "post_arriving")}
+    after = await store.approval_for(SENDER, "subilo", attached=False, recent_photos=[])
+    assert after.reason != "post_arriving"

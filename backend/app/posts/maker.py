@@ -306,8 +306,10 @@ class PostMaker:
                 await self._keep(sender, post_id, args, photos, paths, post, remake)
             # Sending is never cut off halfway: once the images are ready, they all go out.
             with timed(steps, "send"):
+                self._posts.begin_arriving(sender)
                 await self._send(sender, paths, post.text, channel, delivered)
             replaced = await self._posts.deliver(sender, post_id, args.replaces)
+            self._posts.end_arriving(sender)
             if args.replaces and not replaced:
                 logger.info(
                     "post %s replaces %s, which is not pending: ignored", post_id, args.replaces
@@ -362,12 +364,17 @@ class PostMaker:
             # still doesn't use up one of their daily designs.
             if counted_on is not None and not delivered:
                 self._give_back_design(sender, counted_on)
+            self._posts.end_arriving(sender)
             raise
         finally:
             self._generating.discard(sender)
         # After the guard is released, and outside the try: a failing notify must not report a
         # failed post that the Owner already has.
-        await notify(sender, event, channel)
+        try:
+            await notify(sender, event, channel)
+        finally:
+            # A failed send ends here: by now the event has left word that the post is incomplete
+            self._posts.end_arriving(sender)
 
     async def _undo(self, sender: str, post_id: str, replaces: str | None) -> bool:
         """Forget the failed Post and unlock the one it was to replace: True if it was locked.
@@ -619,7 +626,9 @@ class PostMaker:
         try:
             await send()
         except ChannelError as exc:
-            logger.warning("sending part of a post failed (%s), trying once more", exc)
+            # Without the provider's response body, which may quote the Owner's number
+            error = str(exc).partition(":")[0]
+            logger.warning("sending part of a post failed (%s), trying once more", error)
             await asyncio.sleep(self._send_retry_pause_s)
             await send()
 
