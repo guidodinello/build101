@@ -87,8 +87,9 @@ class PostLifecycle:
         self._store = store or InMemoryPosts()
         # What the Owner was last shown or asked, which decides what "sí" or "la segunda" means.
         self._contexts = contexts or InMemoryApprovalContexts()
-        # Senders whose post is arriving right now. In memory: a restart cuts that send off too.
-        self._arriving: set[str] = set()
+        # The posts arriving right now, as (sender, post id). In memory: a restart cuts that send
+        # off too.
+        self._arriving: set[tuple[str, str]] = set()
 
     # Reading
 
@@ -303,7 +304,7 @@ class PostLifecycle:
             has_photos=attached or bool(photos_after(recent_photos, pending)),
             offered=context.offered,
             revising=frozenset(post.id for post in posts if post.status == "revising"),
-            arriving=sender in self._arriving,
+            arriving=any(to == sender for to, _ in self._arriving),
             incomplete=after_incomplete(context, pending),
         )
         await self._save(sender, context, replace(context, listed=tuple(listed or ())))
@@ -336,13 +337,13 @@ class PostLifecycle:
         context = await self._contexts.get(sender)
         await self._save(sender, context, ApprovalContext(incomplete_at=local_now()))
 
-    def begin_arriving(self, sender: str) -> None:
-        """A post's images start going out: until they are all there, the Owner's "subilo" may
+    def begin_arriving(self, sender: str, post_id: str) -> None:
+        """A post's images start going out: until the Owner is told about it, their "subilo" may
         mean a post that can't be approved yet."""
-        self._arriving.add(sender)
+        self._arriving.add((sender, post_id))
 
-    def end_arriving(self, sender: str) -> None:
-        self._arriving.discard(sender)
+    def end_arriving(self, sender: str, post_id: str) -> None:
+        self._arriving.discard((sender, post_id))
 
     async def note_sent(self, sender: str, message_id: str) -> None:
         """Bind the publish question to the exact WhatsApp message that was delivered."""

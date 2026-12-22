@@ -581,3 +581,15 @@ async def test_a_whole_post_after_an_incomplete_one_is_approved_by_subilo() -> N
     await lifecycle.deliver(SENDER, "p2", replaces=old.id)
 
     assert (await says(lifecycle, "subilo")).post_id == "p2"
+
+
+async def test_one_post_done_arriving_does_not_unblock_another_still_arriving() -> None:
+    lifecycle, _ = await lifecycle_with("p1")
+    lifecycle.begin_arriving(SENDER, "p2")
+    lifecycle.begin_arriving(SENDER, "p3")
+
+    lifecycle.end_arriving(SENDER, "p2")
+    assert (await says(lifecycle, "subilo")).reason == "post_arriving"
+
+    lifecycle.end_arriving(SENDER, "p3")
+    assert (await says(lifecycle, "subilo")).post_id == "p1"

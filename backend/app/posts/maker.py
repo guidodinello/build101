@@ -306,10 +306,9 @@ class PostMaker:
                 await self._keep(sender, post_id, args, photos, paths, post, remake)
             # Sending is never cut off halfway: once the images are ready, they all go out.
             with timed(steps, "send"):
-                self._posts.begin_arriving(sender)
+                self._posts.begin_arriving(sender, post_id)
                 await self._send(sender, paths, post.text, channel, delivered)
             replaced = await self._posts.deliver(sender, post_id, args.replaces)
-            self._posts.end_arriving(sender)
             if args.replaces and not replaced:
                 logger.info(
                     "post %s replaces %s, which is not pending: ignored", post_id, args.replaces
@@ -364,7 +363,7 @@ class PostMaker:
             # still doesn't use up one of their daily designs.
             if counted_on is not None and not delivered:
                 self._give_back_design(sender, counted_on)
-            self._posts.end_arriving(sender)
+            self._posts.end_arriving(sender, post_id)
             raise
         finally:
             self._generating.discard(sender)
@@ -373,8 +372,9 @@ class PostMaker:
         try:
             await notify(sender, event, channel)
         finally:
-            # A failed send ends here: by now the event has left word that the post is incomplete
-            self._posts.end_arriving(sender)
+            # Only now: until the event's turn, a "sí" may still answer a question about an older
+            # post, and nothing says yet that this one is incomplete
+            self._posts.end_arriving(sender, post_id)
 
     async def _undo(self, sender: str, post_id: str, replaces: str | None) -> bool:
         """Forget the failed Post and unlock the one it was to replace: True if it was locked.

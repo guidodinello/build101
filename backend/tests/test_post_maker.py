@@ -1671,3 +1671,26 @@ async def test_while_a_post_is_arriving_subilo_does_not_publish_an_older_one(
     assert set(meanwhile) == {(None, "post_arriving")}
     after = await store.approval_for(SENDER, "subilo", attached=False, recent_photos=[])
     assert after.reason != "post_arriving"
+
+
+async def test_a_yes_before_the_message_about_the_new_post_does_not_publish_the_older_one(
+    photos: InMemoryPhotos,
+) -> None:
+    store = PostLifecycle()
+    await store.add(Post("old", SENDER, [PostImage("/media/o.jpg", b"jpeg")], "Mesa"))
+    await store.note_reply(SENDER, "¿Lo subo?", "old")
+    said: list[str | None] = []
+
+    async def owner_first(sender: str, event: Event, channel: object) -> None:
+        """The Owner's "sí" got the lock before this event's turn."""
+        approval = await store.approval_for(SENDER, "sí", attached=False, recent_photos=[])
+        said.append(approval.post_id)
+
+    model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
+    posts, background = maker(model, CountingImageGen(), photos, store=store)
+    await posts.create_post(
+        SENDER, {"brief": "m", "asset_ids": ["f1"], "style": "design"}, FakeChannel(), owner_first
+    )
+    await background.join()
+
+    assert said == [None]

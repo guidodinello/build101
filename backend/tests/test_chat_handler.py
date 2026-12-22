@@ -1296,6 +1296,8 @@ async def test_praise_after_a_half_sent_post_cannot_lead_to_publishing_the_older
         replies=[
             text_reply("Llegaron 2 de 5. ¿Lo armo de nuevo?"),
             text_reply("¡Qué bueno! ¿Lo subo?"),
+            text_reply("¡Dale! ¿Lo subo?"),  # without asking the system: still unclear which one
+            call_reply("approve_post", post_id="old", next="publish_now"),
             text_reply("Ese llegó incompleto. Queda el de la mesa. ¿Lo subo?"),
         ]
     )
@@ -1311,6 +1313,9 @@ async def test_praise_after_a_half_sent_post_cannot_lead_to_publishing_the_older
     assert (await approval()).post_id is None
 
     await chat.handler.handle(message("text", text="sí", message_id="wamid.2"), channel)
+    assert (await approval()).post_id is None
+
+    await chat.handler.handle(message("text", text="sí", message_id="wamid.3"), channel)
     assert (await approval()).post_id == "old"  # now the question was about that one
 
 

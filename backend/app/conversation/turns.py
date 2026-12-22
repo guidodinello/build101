@@ -162,10 +162,9 @@ class Turns:
             if reply is None:
                 return messages_es.REPLY_FAILED
             steps.append(user_step(interrupted_note(reply)))
-        # Told that "subilo" was unclear, the model asks about the older post: that one is offered
-        asked = approval.pending if approval.reason == "incomplete_post_sent" else []
-        offered = asked[0]["post_id"] if asked else None
-        await self._remember(sender, past, [turn.stored, *steps], reply, offered)
+        await self._remember(
+            sender, past, [turn.stored, *steps], reply, older_post_asked_about(steps)
+        )
         return reply
 
     async def note_sent(self, sender: str, message_id: str) -> None:
@@ -434,6 +433,22 @@ def started_action_message(steps: list[Step]) -> str | None:
             case _:
                 pass
     return next((text for names, text in STARTED_ACTIONS if started & names), None)
+
+
+def older_post_asked_about(steps: list[Step]) -> str | None:
+    """The older post this turn's reply is about, if `approve_post` told the model that "subilo"
+    was unclear because a newer post arrived incomplete."""
+    for step in steps:
+        match step:
+            case {"type": "function_result", "name": "approve_post", "result": str() as result}:
+                match json.loads(result):
+                    case {"error": "incomplete_post_sent", "pending": [{"post_id": str() as id_}]}:
+                        return id_
+                    case _:
+                        pass
+            case _:
+                pass
+    return None
 
 
 def interrupted_note(told: str) -> str:
