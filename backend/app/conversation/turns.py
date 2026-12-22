@@ -43,6 +43,7 @@ from .events import (
     Event,
     PhotosReceived,
     PostApproved,
+    PostFailed,
     PostSent,
     Published,
     VideoSent,
@@ -230,6 +231,8 @@ class Turns:
                 # Already approved or replaced while this waited for the lock: nothing to ask.
                 await self._history_extend(sender, past, [step])
                 return
+        if incomplete_post(event):
+            await self._lifecycle.note_incomplete(sender)  # before the model, which may fail
         with_photos = isinstance(event, PhotosReceived)
         turn = _Turn(
             step,
@@ -256,7 +259,12 @@ class Turns:
         if isinstance(event, Published) and event.permalink and event.permalink not in text:
             # The link is data, not copy: it reaches the Owner exactly, whatever the model wrote.
             text = f"{text}\n{event.permalink}"
-        await self._remember(sender, past, [step, *steps], text, offered_post(event))
+        if incomplete_post(event):
+            # Whatever it asks, a "sí" to this message must not publish an older post
+            await self._history_extend(sender, past, [step, *steps])
+            log_reply(sender, text)
+        else:
+            await self._remember(sender, past, [step, *steps], text, offered_post(event))
         sent_id = await send(channel, sender, text, event)
         await self.note_sent(sender, sent_id)
 
@@ -316,7 +324,8 @@ class Turns:
             return
         told = user_step(f'{event.note()}\nThe Owner was told: "{text}"')
         await self._history_extend(sender, past, [told])
-        await self._lifecycle.note_reply(sender, text, offered_post(event))
+        if not incomplete_post(event):
+            await self._lifecycle.note_reply(sender, text, offered_post(event))
         sent_id = await send(channel, sender, text, event)
         await self.note_sent(sender, sent_id)
 
@@ -429,6 +438,11 @@ def interrupted_note(told: str) -> str:
         "[turn interrupted] Your reply to the Owner's message above failed after the actions "
         f'above started; they are under way. The Owner was told: "{told}"'
     )
+
+
+def incomplete_post(event: Event) -> bool:
+    """The event is about a post the Owner has only in part."""
+    return isinstance(event, PostFailed) and event.half_sent
 
 
 def offered_post(event: Event) -> str | None:

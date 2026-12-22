@@ -301,6 +301,7 @@ class PostLifecycle:
             has_photos=attached or bool(photos_after(recent_photos, pending)),
             offered=context.offered,
             revising=frozenset(post.id for post in posts if post.status == "revising"),
+            incomplete=context.incomplete,
         )
         await self._save(sender, context, replace(context, listed=tuple(listed or ())))
         return approval
@@ -317,7 +318,14 @@ class PostLifecycle:
         if target in pending and offer != "none":
             offered = Offer(target, later=offer == "approve_later")
         context = await self._contexts.get(sender)
-        await self._save(sender, context, replace(context, offered=offered))
+        incomplete = context.incomplete and offered is None
+        await self._save(sender, context, replace(context, offered=offered, incomplete=incomplete))
+
+    async def note_incomplete(self, sender: str) -> None:
+        """Part of a post reached the Owner: "subilo" may mean that one, which can't be approved,
+        so no older post is approved by it until a reply asks about that post."""
+        context = await self._contexts.get(sender)
+        await self._save(sender, context, ApprovalContext(incomplete=True))
 
     async def note_sent(self, sender: str, message_id: str) -> None:
         """Bind the publish question to the exact WhatsApp message that was delivered."""

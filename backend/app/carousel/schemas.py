@@ -2,6 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+MIN_SLIDES = 2  # a Carousel; one image alone is another kind of Post
 MAX_SLIDES = 10
 MAX_REFERENCES = 10
 MAX_ITEMS = 5

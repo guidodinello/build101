@@ -906,6 +906,7 @@ async def second_listed(chat: Chat) -> str | None:
 
 
 SENT = PostSent(POST_ID, 1, "photos", ("f1",), (), "Texto")
+HALF_SENT = PostFailed(POST_ID, "design", ("f1",), "mesa", "delivery", images_sent=2, image_count=5)
 BUTTON_EVENTS: list[Event] = [
     BrandConfirmed(),
     BrandFixAsked(),
@@ -1082,6 +1083,7 @@ async def test_a_published_event_without_a_link_adds_nothing() -> None:
 FALLBACKS = [
     (PostFailed(POST_ID, "design", ("f1",), "mesa"), messages_es.JOB_FAILED),
     (PostFailed(POST_ID, "design", ("f1",), "mesa", "deadline"), messages_es.POST_TIMED_OUT),
+    (HALF_SENT, messages_es.POST_INCOMPLETE),
     (Published(POST_ID, PERMALINK), messages_es.published(PERMALINK)),
     (PublishPending(POST_ID), messages_es.PUBLISH_PENDING),
     (PublishFailed(POST_ID), messages_es.PUBLISH_FAILED),
@@ -1265,3 +1267,24 @@ async def test_a_failed_logo_download_keeps_the_logo_already_loaded() -> None:
     await chat.handler.handle(message("text", text="ponele el logo"), FakeChannel())
 
     assert "<brand_logo>uploaded</brand_logo>" in model.calls[1][-1]["content"][1]["text"]
+
+
+@pytest.mark.parametrize("model_works", [True, False])
+async def test_a_half_sent_post_never_turns_the_next_yes_into_an_older_posts_approval(
+    model_works: bool,
+) -> None:
+    """Even when the message about it wrongly ends on the publish question."""
+    model = ScriptedModel(replies=[text_reply("Llegaron 2 de 5. ¿Lo subo?")], fail=not model_works)
+    channel = FakeChannel()
+    chat, _ = build(model)
+    await chat.lifecycle.add(Post("old", SENDER, [PostImage("/media/o.jpg", b"jpeg")], "Mesa"))
+
+    await chat.notify(SENDER, HALF_SENT, channel)
+
+    assert len(channel.sent) == 1
+    assert channel.buttons == []
+    for words in ("sí", "subilo"):
+        approval = await chat.lifecycle.approval_for(
+            SENDER, words, attached=False, recent_photos=[]
+        )
+        assert approval.post_id is None

@@ -2,19 +2,21 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import partial
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.agents.schemas import BrandBrain
 from app.background import BackgroundWork
-from app.carousel.generator import CarouselGenerator
-from app.carousel.schemas import MAX_SLIDES, CarouselBrief, CarouselCopy
-from app.channels.base import ChannelPort
+from app.carousel.generator import CarouselGenerator, keep_generated
+from app.carousel.schemas import MAX_SLIDES, MIN_SLIDES, CarouselBrief, CarouselCopy
+from app.channels.base import ChannelError, ChannelPort
 from app.channels.inbound import mask
 from app.conversation.events import Event, Notify, PostFailed, PostFailure, PostSent
 from app.conversation.outbound import WHATSAPP_CAPTION_MAX
@@ -37,12 +39,14 @@ from .store import Post, PostDesign, PostImage, PostStatus
 
 logger = logging.getLogger(__name__)
 
-MIN_SLIDES = 2
 # Instagram rejects a caption over this, hashtags included (Graph API error 2207010).
 INSTAGRAM_CAPTION_LIMIT = 2200
 # Everything before sending (knowledge, copy, scenes, render, waiting for an image slot) must fit
 # in this; past it the Post fails and the Owner can ask again (BUG-13)
 POST_DEADLINE_S = 240.0
+# Kept free at the end of the deadline to render and review: a failed Slide isn't tried again then
+AFTER_SCENES_S = 60.0
+SEND_RETRY_PAUSE_S = 1.0
 
 
 class CreatePostArgs(BaseModel):
@@ -71,6 +75,8 @@ class RenderedPost:
     headlines: list[str]  # one per slide of a design; empty for photos as they are
     style_prompt: str | None = None  # a design's shared look, kept by its revisions
     design: PostDesign | None = None  # what a new design was rendered from
+    # The Slides that couldn't be made: their number and headline as they were planned
+    missing: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +119,7 @@ class PostMaker:
         *,
         background: BackgroundWork,
         deadline_s: float = POST_DEADLINE_S,
+        send_retry_pause_s: float = SEND_RETRY_PAUSE_S,
     ) -> None:
         self._drafter = drafter
         self._image_gen = image_gen
@@ -129,6 +136,7 @@ class PostMaker:
         self._designs_today: dict[str, tuple[date, int]] = {}
         self._background = background
         self._deadline_s = deadline_s
+        self._send_retry_pause_s = send_retry_pause_s
 
     async def create_post(
         self, sender: str, arguments: dict[str, Any], channel: ChannelPort, notify: Notify
@@ -261,6 +269,8 @@ class PostMaker:
         """`counted_on`: the day this Post took one of the sender's daily designs, if it did."""
         started = time.monotonic()
         steps: dict[str, float] = {}
+        attempts: Counter[int] = Counter()
+        paths: list[str] = []
         delivered: list[str] = []
         event: Event
         try:
@@ -283,6 +293,8 @@ class PostMaker:
                         steps,
                         products,
                         recent,
+                        attempts,
+                        last_try_by=(deadline.when() or 0) - AFTER_SCENES_S,
                     )
             except TimeoutError as exc:
                 if deadline.expired():
@@ -307,27 +319,30 @@ class PostMaker:
                 tuple(photo.id for photo in photos),
                 tuple(post.headlines),
                 post.text,
+                post.missing,
             )
             logger.info(
-                "post %s (%s, %d images) sent to %s in %.1fs (%s)",
+                "post %s (%s, %d images) sent to %s in %.1fs (%s; %s)",
                 post_id,
                 args.style,
                 len(post.images),
                 mask(sender),
                 time.monotonic() - started,
                 step_times(steps),
+                slide_attempts(attempts, [n for n, _ in post.missing]),
             )
         except Exception as exc:
             # The task's boundary: nobody awaits it, so log and tell the Owner.
             reason = failure_reason(exc)
             log = logger.warning if isinstance(exc, PostDeadline) else logger.exception
             log(
-                "post %s failed for %s after %.1fs: %s (%s)",
+                "post %s failed for %s after %.1fs: %s (%s; %s)",
                 post_id,
                 mask(sender),
                 time.monotonic() - started,
                 reason,
                 step_times(steps),
+                slide_attempts(attempts),
             )
             if counted_on is not None and not delivered:
                 self._give_back_design(sender, counted_on)
@@ -340,6 +355,7 @@ class PostMaker:
                 replaces=args.replaces if restored else None,
                 reason=reason,
                 images_sent=len(delivered),
+                image_count=len(paths),
             )
         except asyncio.CancelledError:
             # Shutdown cancelled it: no Owner message now, but a design that never reached them
@@ -413,11 +429,14 @@ class PostMaker:
         steps: dict[str, float] | None = None,
         products: list[CatalogItem] | None = None,
         recent_captions: list[str] | None = None,
+        attempts: Counter[int] | None = None,
+        last_try_by: float | None = None,
     ) -> RenderedPost:
         """The post's images in order (one per photo, unless a design asks for a slide count).
 
         Photos as they are get the logo stamped in a corner (ADR 0027); a design's slides are
-        rendered from templates over text-free scenes, logo included (ADR 0029).
+        rendered from templates over text-free scenes, logo included (ADR 0029). A design goes on
+        without the slides that couldn't be made, while enough of them are left.
         """
         steps = {} if steps is None else steps
         references = [photo.data for photo in photos]
@@ -479,7 +498,18 @@ class PostMaker:
         )
         generator = CarouselGenerator(self._image_gen)
         with timed(steps, "scenes"):
-            scenes = await generator.generate(copy, brief, references, slide_references)
+            scenes = await generator.generate(
+                copy,
+                brief,
+                references,
+                slide_references,
+                attempts=attempts,
+                last_try_by=last_try_by,
+            )
+        planned = copy
+        kept = keep_generated(copy, brief, scenes, slide_references)
+        copy, brief, scenes = kept.copy, kept.brief, kept.scenes
+        slide_references = kept.slide_references
         with timed(steps, "render"):
             rendered = await render_slides(self._renderer, copy, brief, scenes, brand, logo)
         with timed(steps, "review"):
@@ -514,6 +544,7 @@ class PostMaker:
             headlines=[slide.headline for slide in copy.slides],
             style_prompt=style_prompt,
             design=PostDesign(copy, brief, scenes),
+            missing=tuple((n, planned.slides[n - 1].headline) for n in kept.missing),
         )
 
     async def _keep(
@@ -559,7 +590,7 @@ class PostMaker:
         """Numbered images with the post text on the first, so nothing arrives out of order.
 
         Appends the public path of each image to `delivered` once WhatsApp took it, so a send
-        that fails halfway still shows what reached the Owner.
+        that fails halfway still shows what reached the Owner. Each send is tried twice.
         """
         count = len(paths)
         numbers = [
@@ -569,13 +600,28 @@ class PostMaker:
         text_fits = len(first) <= WHATSAPP_CAPTION_MAX
         captions = [first if text_fits else numbers[0], *numbers[1:]]
         for path, image_caption in zip(paths, captions, strict=True):
-            await channel.send_image(
-                sender, self._public_base_url + path, caption=image_caption or None
+            await self._twice(
+                partial(
+                    channel.send_image,
+                    sender,
+                    self._public_base_url + path,
+                    caption=image_caption or None,
+                )
             )
             delivered.append(path)
         if not text_fits:
             logger.warning("post text is %d chars, over the image caption limit", len(caption))
-            await channel.send_text(sender, caption)
+            await self._twice(partial(channel.send_text, sender, caption))
+
+    async def _twice(self, send: Callable[[], Awaitable[str]]) -> None:
+        """A send WhatsApp may have taken before failing can arrive twice: better than a Post the
+        Owner can't approve."""
+        try:
+            await send()
+        except ChannelError as exc:
+            logger.warning("sending part of a post failed (%s), trying once more", exc)
+            await asyncio.sleep(self._send_retry_pause_s)
+            await send()
 
 
 class PostDeadline(Exception):
@@ -590,6 +636,8 @@ def failure_reason(exc: Exception) -> PostFailure:
             return "image_service"
         case RendererError():
             return "renderer"
+        case ChannelError():
+            return "delivery"
         case _:
             return "failed"
 
@@ -606,6 +654,15 @@ def timed(steps: dict[str, float], step: str) -> Iterator[None]:
 
 def step_times(steps: dict[str, float]) -> str:
     return ", ".join(f"{step} {seconds:.1f}s" for step, seconds in steps.items()) or "no steps"
+
+
+def slide_attempts(attempts: Counter[int], missing: list[int] | None = None) -> str:
+    """The image calls each planned Slide took: "slide attempts 1:1 2:1 3:3, not made: 3"."""
+    if not attempts:
+        return "no scenes"
+    counts = " ".join(f"{index}:{attempts[index]}" for index in sorted(attempts))
+    lost = f", not made: {' '.join(map(str, missing))}" if missing else ""
+    return f"slide attempts {counts}{lost}"
 
 
 async def reviewed(

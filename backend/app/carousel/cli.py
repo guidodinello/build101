@@ -13,7 +13,7 @@ from app.media import images
 from app.rendering.factory import build_renderer
 from app.rendering.slides import render_slides
 
-from .generator import CarouselGenerator
+from .generator import CarouselGenerator, keep_generated
 from .schemas import CarouselBrief, CarouselCopy
 
 logger = logging.getLogger("app.carousel.cli")
@@ -73,6 +73,8 @@ async def run(
         copy, brief, [path.read_bytes() for path in photo_paths]
     )
     total_seconds = time.perf_counter() - started
+    kept = keep_generated(copy, brief, slides)
+    copy, brief, slides = kept.copy, kept.brief, kept.scenes
     designed = await render_slides(build_renderer(settings), copy, brief, slides, None, None)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -82,6 +84,7 @@ async def run(
         (out_dir / f"slide-{slide.index}.prompt.txt").write_text(slide.prompt)
     report = {
         "total_seconds": round(total_seconds, 1),
+        "missing": kept.missing,
         "calls": [asdict(record) for record in image_gen.records],
         "slides": [
             {"index": slide.index, "model": slide.model, "attempts": slide.attempts}

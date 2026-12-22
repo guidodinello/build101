@@ -192,6 +192,7 @@ def decide(
     has_photos: bool,
     offered: Offer | None = None,
     revising: frozenset[str] = frozenset(),
+    incomplete: bool = False,
 ) -> tuple[Approval, list[str] | None]:
     """The Approval for one turn and the post ids the next turn may name by number.
 
@@ -208,6 +209,9 @@ def decide(
 
     `revising`: the posts whose new version is being made. None of them can be approved, and
     while one is, "subilo" waits for it rather than guess another post was meant.
+
+    `incomplete`: the last post they got arrived in part and can't be approved, so "subilo" doesn't
+    approve the older one still pending until the Owner was asked about it.
     """
     if has_photos:
         return Approval(), None
@@ -222,6 +226,8 @@ def decide(
     match classify(text):
         case "approve" if revising:
             return Approval(reason="revision_in_progress"), None
+        case "approve" if incomplete and len(pending) == 1:
+            return Approval(reason="incomplete_post_sent", pending=numbered(pending)), None
         case "approve" if len(pending) == 1:
             return Approval(post_id=pending[0].id), None
         case "approve" if pending:

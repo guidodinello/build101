@@ -1,10 +1,12 @@
 import asyncio
 import logging
+from collections import Counter
 from dataclasses import dataclass, field
+from typing import Any
 
 import pytest
 
-from app.carousel.generator import CarouselGenerator, GeneratedSlide
+from app.carousel.generator import CarouselGenerator, GeneratedSlide, keep_generated
 from app.carousel.prompts import ANCHOR_INSTRUCTION, BLOCKED_RETRY_NOTE, PANORAMA_FRAMING
 from app.carousel.schemas import CarouselBrief, CarouselCopy
 from app.imagegen.base import GeneratedImage, ImageGenBlocked, ImageGenUnavailable
@@ -107,18 +109,106 @@ async def test_generate_does_not_retry_when_the_provider_is_unavailable(
     assert len(image_gen.calls) == 1
 
 
-async def test_generate_finishes_the_other_slides_and_logs_their_usage_when_one_fails(
-    carousel_spec: tuple[CarouselCopy, CarouselBrief], caplog: pytest.LogCaptureFixture
+async def test_a_failed_slide_gets_one_more_try_anchored_on_the_cover(
+    carousel_spec: tuple[CarouselCopy, CarouselBrief],
 ) -> None:
     copy, brief = carousel_spec
     image_gen = FakeImageGen(fail_calls={3: ImageGenUnavailable("503")})
+    attempts: Counter[int] = Counter()
 
-    with caplog.at_level(logging.INFO), pytest.raises(ImageGenUnavailable):
+    slides = await CarouselGenerator(image_gen).generate(copy, brief, REFERENCES, attempts=attempts)
+
+    assert [slide.index for slide in slides] == [1, 2, 3, 4]
+    assert attempts == {1: 1, 2: 1, 3: 2, 4: 1}
+    assert slides[2].attempts == 2
+    last = image_gen.calls[-1]
+    assert last.style_image == slides[0].image
+    assert "Photo 3 of 4" in last.prompt and last.prompt.endswith(BLOCKED_RETRY_NOTE)
+
+
+async def test_a_slide_that_keeps_failing_is_left_out_and_the_rest_kept(
+    carousel_spec: tuple[CarouselCopy, CarouselBrief],
+) -> None:
+    copy, brief = carousel_spec
+    blocked = ImageGenBlocked("IMAGE_SAFETY")
+    # Calls: cover, 2, 3, slide 3 again with a simpler scene, 4, then slide 3's last try
+    image_gen = FakeImageGen(fail_calls={3: blocked, 4: blocked, 6: blocked})
+    attempts: Counter[int] = Counter()
+
+    slides = await CarouselGenerator(image_gen).generate(copy, brief, REFERENCES, attempts=attempts)
+    kept = keep_generated(copy, brief, slides, {1: [b"a"], 3: [b"c"], 4: [b"d"]})
+
+    assert [slide.index for slide in slides] == [1, 2, 4]
+    assert attempts == {1: 1, 2: 1, 3: 3, 4: 1}
+    assert kept.missing == (3,)
+    assert kept.copy.slides == [copy.slides[0], copy.slides[1], copy.slides[3]]
+    assert [scene.index for scene in kept.brief.slides] == [1, 2, 3]
+    assert kept.brief.slides[2].scene_prompt == brief.slides[3].scene_prompt
+    assert [scene.index for scene in kept.scenes] == [1, 2, 3]
+    assert kept.scenes[2].image == slides[2].image
+    assert kept.slide_references == {1: [b"a"], 3: [b"d"]}
+
+
+async def test_a_two_slide_carousel_fails_when_its_second_slide_does(
+    carousel_spec: tuple[CarouselCopy, CarouselBrief],
+) -> None:
+    copy, brief = carousel_spec
+    copy = copy.model_copy(update={"slides": copy.slides[:2]})
+    brief = brief.model_copy(update={"slides": brief.slides[:2]})
+    failure = ImageGenUnavailable("503")
+    image_gen = FakeImageGen(fail_calls={2: failure, 3: failure})
+
+    with pytest.raises(ImageGenUnavailable):
+        await CarouselGenerator(image_gen).generate(copy, brief, REFERENCES)
+
+    assert len(image_gen.calls) == 3
+
+
+async def test_a_failed_slide_is_not_tried_again_without_time_left(
+    carousel_spec: tuple[CarouselCopy, CarouselBrief],
+) -> None:
+    copy, brief = carousel_spec
+    image_gen = FakeImageGen(fail_calls={3: ImageGenUnavailable("503")})
+    now = asyncio.get_running_loop().time()
+
+    slides = await CarouselGenerator(image_gen).generate(
+        copy, brief, REFERENCES, last_try_by=now - 1
+    )
+
+    assert [slide.index for slide in slides] == [1, 2, 4]
+    assert len(image_gen.calls) == 4
+
+
+async def test_a_last_try_that_hangs_does_not_lose_the_finished_slides(
+    carousel_spec: tuple[CarouselCopy, CarouselBrief], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class HangsAtTheEnd(FakeImageGen):
+        async def generate(self, *args: Any, **kwargs: Any) -> GeneratedImage:
+            if len(self.calls) == 4:
+                await asyncio.Event().wait()
+            return await FakeImageGen.generate(self, *args, **kwargs)
+
+    copy, brief = carousel_spec
+    monkeypatch.setattr("app.carousel.generator.LAST_TRY_S", 0.05)
+    image_gen = HangsAtTheEnd(fail_calls={3: ImageGenUnavailable("503")})
+
+    slides = await CarouselGenerator(image_gen).generate(copy, brief, REFERENCES)
+
+    assert [slide.index for slide in slides] == [1, 2, 4]
+
+
+async def test_generate_logs_the_finished_slides_when_an_unexpected_error_stops_it(
+    carousel_spec: tuple[CarouselCopy, CarouselBrief], caplog: pytest.LogCaptureFixture
+) -> None:
+    copy, brief = carousel_spec
+    image_gen = FakeImageGen(fail_calls={4: RuntimeError("bug")})
+
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError):
         await CarouselGenerator(image_gen).generate(copy, brief, REFERENCES)
 
     assert len(image_gen.calls) == 4
     finished = [r.getMessage() for r in caplog.records if "finished before" in r.getMessage()]
-    assert len(finished) == 2
+    assert len(finished) == 3
     assert all("{'output_tokens': 1680}" in message for message in finished)
 
 

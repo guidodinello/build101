@@ -17,6 +17,9 @@ class ApprovalContext:
     listed: tuple[str, ...] = ()
     # The post the assistant's last message asked to publish, which a bare "sí" approves.
     offered: Offer | None = None
+    # The last post they got arrived incomplete and nothing was offered since, so "subilo" may
+    # mean that one: it doesn't approve an older post until the Owner is asked about it.
+    incomplete: bool = False
 
 
 class ApprovalContexts(Protocol):
@@ -82,9 +85,14 @@ def _to_json(context: ApprovalContext) -> dict[str, Any]:
             "later": offered.later,
             "message_id": offered.message_id,
         },
+        "incomplete": context.incomplete,
     }
 
 
 def _from_json(stored: dict[str, Any]) -> ApprovalContext:
     offered = stored.get("offered")
-    return ApprovalContext(tuple(stored.get("listed") or ()), Offer(**offered) if offered else None)
+    return ApprovalContext(
+        tuple(stored.get("listed") or ()),
+        Offer(**offered) if offered else None,
+        incomplete=stored.get("incomplete", False),
+    )

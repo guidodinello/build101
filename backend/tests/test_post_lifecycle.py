@@ -524,3 +524,45 @@ async def test_only_a_pending_post_can_be_locked_for_a_revision() -> None:
 
     assert post.status == "publishing"
     assert not await lifecycle.cancel_revision(SENDER, "p1")
+
+
+# A newer Post that arrived incomplete (#214)
+
+
+async def says(lifecycle: PostLifecycle, words: str) -> Approval:
+    return await lifecycle.approval_for(SENDER, words, attached=False, recent_photos=[])
+
+
+async def test_after_an_incomplete_post_subilo_does_not_publish_the_older_one() -> None:
+    lifecycle, _ = await lifecycle_with("p1")
+    await lifecycle.note_reply(SENDER, "¡Listo! ¿Lo subo?", "p1")
+    await lifecycle.note_sent(SENDER, "wamid.OUT")
+
+    await lifecycle.note_incomplete(SENDER)
+
+    asked = await says(lifecycle, "subilo")
+    assert (asked.post_id, asked.reason) == (None, "incomplete_post_sent")
+    assert [item["post_id"] for item in asked.pending] == ["p1"]
+    assert (await says(lifecycle, "subilo")).post_id is None  # insisting changes nothing
+    assert (await says(lifecycle, "sí")).post_id is None
+    assert (await lifecycle.reaction_approval(SENDER, "👍", "wamid.OUT", [])).post_id is None
+
+
+@pytest.mark.parametrize("words", ["subilo", "sí"])
+async def test_once_asked_about_the_older_post_the_owner_can_approve_it(words: str) -> None:
+    lifecycle, _ = await lifecycle_with("p1")
+    await lifecycle.note_incomplete(SENDER)
+    await lifecycle.note_reply(SENDER, "Ese llegó incompleto.")  # asks about nothing
+    assert (await says(lifecycle, "subilo")).post_id is None
+
+    await lifecycle.note_reply(SENDER, "Queda el de la mesa. ¿Lo subo?")
+
+    assert (await says(lifecycle, words)).post_id == "p1"
+
+
+async def test_the_buttons_of_the_older_post_still_work_after_an_incomplete_one() -> None:
+    lifecycle, [post] = await lifecycle_with("p1")
+    await lifecycle.note_incomplete(SENDER)
+
+    assert await lifecycle.approve(SENDER, "p1") is not None
+    assert await lifecycle.authorize_tap(SENDER, post.id) is not None
