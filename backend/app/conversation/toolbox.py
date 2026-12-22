@@ -1,16 +1,16 @@
 import logging
 from typing import Any
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from app.channels.base import ChannelPort
 from app.channels.inbound import mask
+from app.db.session import DB_ERRORS
 from app.llm.client import FunctionCall
 from app.posts.lifecycle import PostLifecycle
 from app.posts.maker import PostMaker
 from app.posts.publish import PostPublisher
 from app.posts.store import Post
 from app.posts.video_maker import VideoMaker
+from app.storage import StorageError
 
 from .approval import CAPTION_START_CHARS, Approval
 from .brand import BrandFlow
@@ -71,7 +71,7 @@ class Toolbox:
         logger.debug("tool %s arguments: %s", call.name, call.arguments)
         try:
             result = await self._dispatch(call, sender, channel, notify, approval, owner_request)
-        except SQLAlchemyError:
+        except (*DB_ERRORS, StorageError):
             logger.warning("tool %s failed for %s", call.name, mask(sender), exc_info=True)
             result = {"error": "action_failed"}
         error = result.get("error")

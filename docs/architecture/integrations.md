@@ -44,7 +44,7 @@ Limits we design around. They are WhatsApp's own limits (Meta's Cloud API), so w
 - **Webhook headers:** `X-Webhook-Event` (`whatsapp.message.received`), `X-Webhook-Signature` (hex HMAC-SHA256 of the raw body with the webhook secret), `X-Idempotency-Key`, `X-Webhook-Payload-Version: v2`. Kapso expects `200` within 10 s and retries about twice. Batching is off.
 - **Payload v2 is not Meta's `entry/changes` envelope.** Top level: `message`, `conversation`, `phone_number_id`. `message` has Meta-style fields (`id` = `wamid...`, `from`, `type`, `timestamp`, `text.body` / `interactive` / `image` / `audio`) plus `message.kapso{...}`. `kapso.content` repeats the last text of the conversation, so it is never used as the message text.
 - **Button tap:** `type: "interactive"`, `interactive: {type: "button_reply", button_reply: {id, title}}`; our own ids (`post_approve:<uuid>`) come back intact.
-- **Reaction:** `type: "reaction"`, `reaction: {message_id, emoji}` ([Kapso message events](https://docs.kapso.ai/docs/platform/webhooks/message-events.md)). It is normalized with both values and marked read without the typing indicator. Reactions are silent except a 👍 or ✅ targeting the exact delivered `¿Lo subo?` message, which approves and starts publishing that Post through the same code-enforced Approval guard. Other reactions never call the model or interrupt photo-batch handling.
+- **Reaction:** `type: "reaction"`, `reaction: {message_id, emoji}` ([Kapso message events](https://docs.kapso.ai/docs/platform/webhooks/message-events.md)). It is normalized with both values and marked read without the typing indicator. Reactions are silent except a 👍 or ✅ targeting the exact delivered `¿Lo subo?` message, which approves and starts publishing that Post through the same code-enforced Approval guard. If the database fails on a yes emoji, the Owner is asked to try again, so an Approval is never lost in silence. Other reactions never call the model or interrupt photo-batch handling.
 - **Image:** `image{id, link, mime_type, sha256, url}`, `kapso.media_url` and `kapso.media_data{content_type, byte_size, filename}`. The caption is **not** in `image.caption` but in `kapso.message_type_data.caption`; the parser reads Meta's field first and falls back to Kapso's.
 - **Audio (voice note):** `audio{id, link, mime_type, sha256, url, voice}` with `mime_type: "audio/ogg; codecs=opus"` (`kapso.media_data.content_type` says `audio/ogg`; we keep the first), plus `kapso.transcript.text`, already transcribed in the first webhook.
 - **Media download:** `GET kapso.media_url` with `X-API-Key` returned `200` with the bytes. `ChannelPort.download_media(media_id)` uses the documented two steps instead ([Receiving](#receiving)), confirmed live for a photo and a voice note; `media_url` stays on `InboundMessage` as a fallback. The download URL carries a signed `token` query param: `app/log_redaction.py` redacts it (and `key`) from the `httpx` INFO log lines, wired in `app/main.py`; `httpx` stays at INFO so Gemini/Kapso status codes remain visible.
@@ -81,13 +81,13 @@ Sending: `POST https://graph.facebook.com/{META_GRAPH_VERSION}/{META_PHONE_NUMBE
 
 // image (public URL; must be reachable by Meta)
 {"messaging_product": "whatsapp", "to": "59899123456", "type": "image",
- "image": {"link": "https://.../renders/abc.jpg", "caption": "..."}}
+ "image": {"link": "https://<backend>/media/<token>.jpg", "caption": "..."}}
 
 // reply buttons with image header (post preview)
 {"messaging_product": "whatsapp", "to": "59899123456", "type": "interactive",
  "interactive": {
    "type": "button",
-   "header": {"type": "image", "image": {"link": "https://.../renders/abc.jpg"}},
+   "header": {"type": "image", "image": {"link": "https://<backend>/media/<token>.jpg"}},
    "body": {"text": "📝 Post para el martes 21 — \"Mesa Nórdica\"\n\n..."},
    "action": {"buttons": [
      {"type": "reply", "reply": {"id": "post_approve:7f3c...", "title": "Aprobar"}},
@@ -163,7 +163,7 @@ GET /v1/connect/instagram?profileId=prof_...&redirect_url=https://<frontend>/o/<
 POST /v1/posts
 {
   "content": "<caption + hashtags>",
-  "mediaItems": [{"type": "image", "url": "https://<supabase>/storage/v1/object/public/renders/<id>.jpg"}],
+  "mediaItems": [{"type": "image", "url": "https://<backend>/media/<token>.jpg"}],
   "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>",
                  "platformSpecificData": {"isAiGenerated": true}}],  # designed Posts only (ADR 0037)
   "publishNow": true
@@ -183,8 +183,8 @@ GET /v1/posts/<post_id>
 POST /v1/posts
 {
   "content": "<caption + hashtags>",
-  "mediaItems": [{"type": "image", "url": "https://<supabase>/storage/v1/object/public/renders/<business_id>/<post_id>-r<rev>-s1.jpg"},
-                 {"type": "image", "url": "...-s2.jpg"}, ...],
+  "mediaItems": [{"type": "image", "url": "https://<backend>/media/<token-1>.jpg"},
+                 {"type": "image", "url": "https://<backend>/media/<token-2>.jpg"}, ...],
   "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>",
                  "platformSpecificData": {"isAiGenerated": true}}],  # designed Posts only (ADR 0037)
   "publishNow": true
@@ -195,7 +195,7 @@ A designed Post's text lives in its pixels, so each image item also carries `alt
 
 A designed Post also sends `platformSpecificData.isAiGenerated: true` on its Instagram target, so Instagram shows its AI label; photos as they are don't ([ADR 0037](../decisions/0037-ai-label-on-designed-posts.md)). **Not verified live.**
 
-Zernio's Instagram page says carousels take up to 10 items and are cropped to the first item's ratio ([Zernio Instagram](https://docs.zernio.com/platforms/instagram), [research](../research/media-uploads.md#publishing-video-and-carousels-zernio-instagram)); every slide is 1080×1350, so nothing is cropped. **Not verified:** that several `mediaItems` without any other field publish as a carousel, and that it works with our public `renders` URLs. Test one carousel publish on the demo IG before relying on it (T55).
+Zernio's Instagram page says carousels take up to 10 items and are cropped to the first item's ratio ([Zernio Instagram](https://docs.zernio.com/platforms/instagram), [research](../research/media-uploads.md#publishing-video-and-carousels-zernio-instagram)); every slide is 1080×1350, so nothing is cropped. **Not verified:** that several `mediaItems` without any other field publish as a carousel, and that it works with our `/media` URLs. Test one carousel publish on the demo IG before relying on it (T55).
 
 ```python
 # 4. Reel (T60): one video, no contentType (Zernio publishes a single video as a Reel)
@@ -214,7 +214,7 @@ Sources, read 2026-10-19: "A single video publishes as a Reel with no `contentTy
 
 Gotchas:
 
-- Media URL must be **public HTTPS returning the raw file**, JPEG/PNG < 8 MB, aspect ratio between 4:5 and 1.91:1. Our post images are 1080×1350 (4:5) JPEG in the public `renders` bucket, which fits.
+- Media URL must be **public HTTPS returning the raw file**, JPEG/PNG < 8 MB, aspect ratio between 4:5 and 1.91:1. Our post images are 1080×1350 (4:5) JPEG served at `/media/{token}.jpg`, which fits.
 - **Reels** (Could; [Zernio Instagram](https://docs.zernio.com/platforms/instagram), [research](../research/media-uploads.md)): MP4/MOV, H.264, 3–90 s, ≤ 300 MB, 9:16 recommended. The Owner's video lives in the **private** `assets` bucket, so pass a signed URL valid long enough for Zernio to fetch it (24 h; for a scheduled Reel, sign it when `publish_post` runs, not when the Post is approved). Zernio caps Reels at 90 s while Meta allows 15 min: the Asset Analyst only marks videos of 3–90 s as `reel_suitable` until a real test proves otherwise. Videos that aren't H.264 (e.g. iPhone HEVC) may need a transcode; test with a real phone video before the hackathon.
 - Reels publish slower than images (Meta processes the video), so "publish now" can take a minute or more; the Zernio `post.published` webhook, not the `201`, is what confirms it.
 - **`publishNow` is not always synchronous.** The OpenAPI spec says `publishNow: true` publishes "synchronously, inside this request", but on the live test (2026-10-18) the demo Instagram answered **201 with `post.status = "publishing"`**, the Instagram entry `processing` and no `platformPostUrl`; about 10 s later `GET /v1/posts/{id}` returned `published` with the URL, and the post really went live. A 201 is therefore not a confirmation, and mapping `publishing` to a failure would report a failure for a post that goes out (and a retry would publish it twice).
@@ -300,10 +300,10 @@ See [agents.md](agents.md#llm-client-conventions) for the full conventions (mode
 - **Plan:** the **Free plan** is enough for the Must scope ([ADR 0016](../decisions/0016-demo-scope-one-post.md)): photos and logos only, ≤ 10 MB each, well under its 50 MB per-file and 1 GB storage caps. Move to **Pro** (US$25/month) and set the **global file size limit to 300 MB** (the Instagram Reel maximum) only when the Could video work starts ([ADR 0012](../decisions/0012-catalog-content-dashboard-reels.md), [research](../research/media-uploads.md)). Record `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` (backend only, never in the frontend), `DATABASE_URL` (use the **session pooler** connection string for asyncpg; the transaction pooler breaks prepared statements unless `statement_cache_size=0`).
 - `SUPABASE_SERVICE_ROLE_KEY` is the **legacy `service_role` JWT**: `app/storage.py` sends it as the `apikey` header and as the `Authorization: Bearer` token, so a new-style `sb_secret_...` key is not what the code expects. The session pooler host comes from `supabase link` (`supabase/.temp/pooler-url`: for `build101` it is `aws-1-sa-east-1.pooler.supabase.com:5432`, not `aws-0`).
 - Apply the schema with `uv run alembic upgrade head` (see [data-model.md](data-model.md)); on Railway it runs as the pre-deploy command ([backend README § Deploy](../../backend/README.md#deploy)).
-- Buckets: `assets` (**private**; bucket file limit 10 MB for the Must scope, 300 MB once video is on) and `renders` (**public**; the final 1080×1350 post images, i.e. the resized variations from [Image generation](#image-generation); the name is kept from the template design).
+- Buckets: `assets` (**private**; bucket file limit 10 MB for the Must scope, 300 MB once video is on) and `renders` (**private**, 10 MB, JPEG only; the final 1080×1350 post images and the text-free scenes of a design; [ADR 0038](../decisions/0038-durable-posts-private-renders.md)). WhatsApp and Zernio download an image from the backend, `/media/{token}.jpg`, which reads it from the bucket when it is no longer in memory.
 - Python: `supabase` client for storage only (`storage.from_(bucket).upload(path, data, {"content-type": mime})`, `create_signed_url(path, 3600)`, `create_signed_upload_url(path)`, `get_public_url(path)`); SQLAlchemy 2 async + asyncpg for the DB.
 - **Browser uploads** ([api.md](api.md#uploads)): the backend calls `create_signed_upload_url(path)` (valid 2 h) and returns the URL and token. The frontend uploads photos and logos (≤ 10 MB) with a single `PUT` of the same shape as `uploadToSignedUrl` from `@supabase/supabase-js` (`frontend/lib/upload.ts`; Supabase only recommends resumable uploads above 6 MB, it doesn't require them). Videos (Could) would use TUS (`tus-js-client`, 6 MB chunks, endpoint `{SUPABASE_URL}/storage/v1/upload/resumable/sign`, header `x-signature: <token>`), so a dropped phone connection resumes instead of restarting. The upload URL the backend returns is absolute and carries its token, so the frontend needs no Supabase key or URL of its own. Not verified yet: whether signed uploads need any Storage policy with RLS on the bucket; test it before the hackathon.
-- Storage paths: `assets/{business_id}/{asset_id}.{ext}` (a HEIC original is replaced by `{asset_id}.jpg`), `assets/{business_id}/{asset_id}-llm.jpg` (the copy of a photo or logo the agents read, ≤ 1536 px), `assets/{business_id}/{asset_id}-wa.mp4` (WhatsApp preview of a video), `assets/{business_id}/{frame_asset_id}.jpg` (frames saved from a video), `renders/{business_id}/{post_id}-r{revision}-v{n}.jpg` (variation `n` of a revision; a new path per revision, so WhatsApp/IG never serve a cached old image).
+- Storage paths: `assets/{business_id}/{asset_id}.{ext}` (a HEIC original is replaced by `{asset_id}.jpg`), `assets/{business_id}/{asset_id}-llm.jpg` (the copy of a photo or logo the agents read, ≤ 1536 px), `assets/{business_id}/{asset_id}-wa.mp4` (WhatsApp preview of a video), `assets/{business_id}/{frame_asset_id}.jpg` (frames saved from a video), `renders/{business_id}/{post_id}-r0-s{n}.jpg` (Slide `n`, or the only image) and `-s{n}-scene.jpg` (its scene). A revision is a new Post, so its paths and links are new and WhatsApp/IG never serve a cached old image; one that changes only the caption reuses the files under new links.
 
 ## Video processing (ffmpeg)
 
@@ -361,7 +361,7 @@ resp = await client.aio.models.generate_content(
 - **References:** each photo goes through `app/media/images.py:prepare_reference` (HEIC ok, ≤ 1536 px long side, JPEG) and is sent as a labelled inline part, which keeps ~10 photos under Gemini's 20 MB inline request cap.
 - **Concurrency:** one process-wide semaphore of `IMAGE_GEN_MAX_CONCURRENCY` (default 4) around every provider call, shared by variations and carousel slides.
 - **Carousels** ([ADR 0022](../decisions/0022-carousels-in-mvp.md), [ADR 0029](../decisions/0029-designed-slides-ai-scene-code-layout.md)): `CarouselGenerator` generates text-free scenes: the cover first, then the other slides in parallel, each with the cover passed as `style_image` (sent after the product photos, labelled "Another slide of this carousel", since `gemini-nano-banana-2.1` has no style-reference slot) and a prompt from `build_slide_prompt(..., anchored=True)`. A redone slide anchors on the current cover; a redone cover anchors on slide 2. A `panorama` is one call at `16:9`, `21:9`, `4:1` or `8:1` (by slide count) and 4K, center-cropped to N × 4:5 and sliced with `slice_panorama`; its redo regenerates the whole scene. Slides are about $0.05 each at 2K plus input tokens; a panorama is one 4K image ($0.113). The [Slide renderer](#slide-renderer-takumi-on-vercel) then sets the design over each scene.
-- **Post-processing** (`app/media/images.py`, Pillow): center-crop to 4:5 if needed (Gemini 2K is 1856×2304, slightly off 4:5) and resize to **1080×1350**, JPEG quality 90, then upload to the public `renders` bucket. Image Posts are only resized; designed slides are composed by the Slide renderer below.
+- **Post-processing** (`app/media/images.py`, Pillow): center-crop to 4:5 if needed (Gemini 2K is 1856×2304, slightly off 4:5) and resize to **1080×1350**, JPEG quality 90, then upload to the `renders` bucket. Image Posts are only resized; designed slides are composed by the Slide renderer below.
 - **Runs in the job runner**, never in the webhook ([ADR 0005](../decisions/0005-single-instance-in-process-jobs.md)). Variations of one Post run concurrently, under the shared semaphore so a Post doesn't exhaust the provider's rate limit.
 - **Cost:** every call logs the provider's `usage` (input images, prompt, thinking, output) in `agent_runs` (`agent = 'image_gen'`), so the dollars per variation can be computed. Gemini lists $0.0504 per 2K output image plus input and thinking tokens; OpenAI's per-image cost for 2.5 is not documented.
 - **Data:** only call Gemini from a project with billing linked: unpaid use (AI Studio, free quota) is used for training. Paid-tier Gemini and the OpenAI API don't train on our images.

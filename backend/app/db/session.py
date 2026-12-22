@@ -1,6 +1,7 @@
 from collections.abc import AsyncIterator
 from functools import cache
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -9,6 +10,10 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.config import get_settings
+
+# What a failed query raises: asyncpg's "connection refused" and timeouts arrive unwrapped, as
+# OSError, not as SQLAlchemyError.
+DB_ERRORS = (SQLAlchemyError, OSError)
 
 
 def create_engine(database_url: str) -> AsyncEngine:

@@ -144,8 +144,8 @@ def build(
             model=model,
             image_gen=image_gen or CountingImageGen(),
             renderer=MockRenderer(),
-            publisher=MockPublisher(delay_s=0),
-            images=PublicImages(),
+            publisher=options.pop("publisher", None) or MockPublisher(delay_s=0),
+            images=options.pop("images", None) or PublicImages(),
             videos=PublicVideos(),
             background=background,
             public_backend_url="https://backend.test",
@@ -235,6 +235,28 @@ async def test_yes_reaction_to_the_exact_publish_question_starts_publish() -> No
     assert channel.sent == []
     assert model.calls == []
     await background.join()
+
+
+@pytest.mark.parametrize(
+    ("emoji", "sent"), [("👍", [(SENDER, messages_es.REPLY_FAILED)]), ("❤️", [])]
+)
+async def test_a_yes_reaction_the_database_lost_is_not_silent(
+    monkeypatch: pytest.MonkeyPatch, emoji: str, sent: list[tuple[str, str]]
+) -> None:
+    channel = FakeChannel()
+    chat, _ = build(ScriptedModel())
+
+    async def database_down(*_: object) -> None:
+        raise SQLAlchemyError("down")
+
+    monkeypatch.setattr(chat.lifecycle, "reaction_approval", database_down)
+    reaction = message(
+        "text", kind="reaction", reaction_emoji=emoji, reaction_message_id="wamid.OUT"
+    )
+
+    await chat.handler.handle(reaction, channel)
+
+    assert channel.sent == sent
 
 
 async def test_second_turn_resends_history_with_thought_steps() -> None:
@@ -735,7 +757,7 @@ async def start_gated_post(
 ) -> tuple[Chat, BackgroundWork, FakeChannel, asyncio.Event]:
     """A design post asked for and generating: it is sent once the returned gate is set."""
     monkeypatch.setattr(
-        "app.posts.maker.uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=POST_ID * 2))
+        "app.posts.maker.uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=POST_ID))
     )
     gate, channel = asyncio.Event(), FakeChannel()
     chat, background = build(model, CountingImageGen(gate=gate))

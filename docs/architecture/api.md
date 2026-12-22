@@ -359,7 +359,9 @@ class VideoGenPort(Protocol):
 # leave it unset (Veo accepts only "allow_all" there, the default).
 # app/videogen/factory.py: build_video_gen(settings) -> VideoGenPort | None   # None while the flag is off
 
-# app/media/public.py  (MP4s next to the JPEGs; in memory, lost on restart)
+# app/media/public.py  (MP4s in memory, lost on restart; JPEGs too, but `PublicImages.find` falls
+# back to the private `renders` bucket through DbPosts.image, ADR 0038)
+# GET | HEAD /media/{token}.jpg -> image/jpeg; 404 for an unknown token, 503 if it can't be read now
 class PublicVideos:
     def add(self, data: bytes) -> str: ...            # "/media/{token}.mp4", relative to the public URL
     def keep(self, path: str, data: bytes) -> None: ... # serve again as the newest; cap 20 clips

@@ -56,7 +56,7 @@ Check the hackathon rules first: if pre-written code is not allowed, do only acc
 - [ ] Kapso account (Free plan) and a number: the free US number or the sandbox; webhook pointed at the backend. At the hackathon this moved to hour 1 ([ADR 0020](../decisions/0020-whatsapp-via-kapso.md), [integrations.md](../architecture/integrations.md#kapso-setup-hour-1)). Meta's developer app and System User token only if plan B is needed.
 - [ ] Google project with a **billing account linked** and a Gemini API key (unpaid use trains on images). OpenAI key and Organization Verification only if the fallback is needed ([ADR 0019](../decisions/0019-image-provider-gemini.md)).
 - [ ] Zernio account + API key; demo IG account switched to **Business or Creator**; one manual test post via their dashboard.
-- [ ] Supabase project (the **Free** plan is enough for the Must scope: photos only); `assets` (private) and `renders` (public) buckets. Pro + a 300 MB file limit only if the Could video work starts ([../research/media-uploads.md](../research/media-uploads.md)).
+- [ ] Supabase project (the **Free** plan is enough for the Must scope: photos only); `assets` and `renders` buckets, both private. Pro + a 300 MB file limit only if the Could video work starts ([../research/media-uploads.md](../research/media-uploads.md)).
 - [ ] Vercel project linked to the repo (`frontend/` root).
 - [ ] Railway account verified through GitHub (Trial); check the Trial's end date against the demo ([ADR 0017](../decisions/0017-backend-host-railway.md)).
 - [x] ~~Call Zernio's `GET /v1/accounts/{accountId}/posts` for the demo IG~~: the feed import (T53) reads through our own Meta app instead ([ADR 0028](../decisions/0028-read-instagram-with-our-meta-app.md)).

@@ -14,14 +14,13 @@ from datetime import datetime
 from functools import cache
 from pathlib import Path
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from app.background import BackgroundWork
 from app.channels.base import ChannelError, ChannelPort
 from app.channels.inbound import mark_read, mask
 from app.conversation import commercial_dates
 from app.conversation.commercial_dates import WEEKDAYS
 from app.copy import messages_es
+from app.db.session import DB_ERRORS
 from app.knowledge.base import Knowledge
 from app.llm.client import (
     ChatModel,
@@ -166,7 +165,11 @@ class Turns:
         return reply
 
     async def note_sent(self, sender: str, message_id: str) -> None:
-        await self._lifecycle.note_sent(sender, message_id)
+        try:
+            await self._lifecycle.note_sent(sender, message_id)
+        except DB_ERRORS:
+            # The Owner has the message; without this only a yes by reaction isn't understood.
+            logger.warning("the sent question was not kept for %s", mask(sender), exc_info=True)
 
     async def reaction(
         self, sender: str, emoji: str | None, target_message_id: str | None, channel: ChannelPort
@@ -379,7 +382,7 @@ class Turns:
         try:
             photos = await self._library.photos(sender)
             logo = await self._library.logo(sender)
-        except (SQLAlchemyError, StorageError):
+        except (*DB_ERRORS, StorageError):
             # Answer with the photos and logo already loaded rather than not at all.
             logger.warning("loading the brand photos failed for %s", mask(sender), exc_info=True)
             return

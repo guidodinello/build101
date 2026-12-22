@@ -9,7 +9,7 @@
 
 ## Decision
 
-- **PostgreSQL on Supabase** (free tier), plus **Supabase Storage** for files (private `assets` bucket, public `renders` bucket).
+- **PostgreSQL on Supabase** (free tier), plus **Supabase Storage** for files (private `assets` and `renders` buckets; amended 2026-12-22 by [ADR 0038](0038-durable-posts-private-renders.md), was "public `renders` bucket").
 - **SQLAlchemy 2 (async) + asyncpg** in the backend; the backend is the only database client: it connects as the table owner, and every table has RLS on, with no policies and no grants for Supabase's Data API roles (amended 2026-10-20 by migration `0007`, was "service role key, RLS off for the demo": Supabase serves `public` to anyone with the publishable key whether or not a client uses it; 2026-10-19 audit, finding SEC-1). The service role key is only for Storage.
 - **Alembic** migrations from the first commit; the schema in data-model.md is the initial migration. Schema conventions follow [`.claude/rules/database.md`](../../.claude/rules/database.md).
 - UUID primary keys, because row IDs travel in WhatsApp button payloads and web URLs, where sequential IDs would be guessable; table volumes are tiny.

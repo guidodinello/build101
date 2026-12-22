@@ -14,6 +14,9 @@ from .photos import Photo
 
 logger = logging.getLogger(__name__)
 
+# A photo's number is its place in this order, so every reader of the numbers must share it.
+PHOTO_ORDER = (BrandAsset.created_at, BrandAsset.id)
+
 
 class BrandLibrary:
     """The photos the Owner uploaded in the wizard or sent in the chat, offered to the chat as
@@ -39,7 +42,7 @@ class BrandLibrary:
                 await db.scalars(
                     select(BrandAsset)
                     .where(BrandAsset.business_id == business.id, BrandAsset.kind == "photo")
-                    .order_by(BrandAsset.created_at, BrandAsset.id)
+                    .order_by(*PHOTO_ORDER)
                 )
             ).all()
             products = dict(
@@ -52,7 +55,7 @@ class BrandLibrary:
                 ).all()
             )
         numbered = [
-            (f"b{n}", asset)
+            (library_id(n), asset)
             for n, asset in enumerate(assets, start=1)
             if asset.status == "ready" and asset.archived_at is None
         ]
@@ -108,6 +111,20 @@ class BrandLibrary:
             logger.warning("the agents' copy of asset %s is missing", asset.id)
             return
         self._images[asset.id] = data
+
+
+def library_id(number: int) -> str:
+    return f"b{number}"
+
+
+async def library_photo_ids(db: AsyncSession, business_id: uuid.UUID) -> dict[uuid.UUID, str]:
+    """The id `BrandLibrary` offers each photo of the Business by, archived ones included."""
+    ids = await db.scalars(
+        select(BrandAsset.id)
+        .where(BrandAsset.business_id == business_id, BrandAsset.kind == "photo")
+        .order_by(*PHOTO_ORDER)
+    )
+    return {asset_id: library_id(n) for n, asset_id in enumerate(ids, start=1)}
 
 
 def describe(asset: BrandAsset, product: str | None) -> str:

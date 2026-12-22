@@ -2,10 +2,11 @@
 
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from app.posts.store import Post
+from app.posts.store import ApprovalSource, Post
 
 Intent = Literal["approve", "approve_later", "none"]
 
@@ -168,6 +169,7 @@ class Approval:
     post_id: str | None = None
     reason: str = "approval_not_explicit"
     pending: list[dict[str, Any]] = field(default_factory=list)
+    source: ApprovalSource = "text"  # means nothing without a `post_id`
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +188,7 @@ class Offer:
 def decide(
     text: str,
     pending: list[Post],
-    listed: list[str] | None,
+    listed: Sequence[str] | None,
     has_photos: bool,
     offered: Offer | None = None,
     revising: frozenset[str] = frozenset(),
@@ -210,11 +212,11 @@ def decide(
     if has_photos:
         return Approval(), None
     if listed and (number := ordinal(text, len(listed))):
-        return approve_if_pending(listed[number - 1], pending, revising), None
+        return approve_if_pending(listed[number - 1], pending, "numbered", revising), None
     if offered and is_yes(text):
         if offered.later:
             return Approval(reason="scheduling_not_available"), None
-        return approve_if_pending(offered.post_id, pending, revising), None
+        return approve_if_pending(offered.post_id, pending, "yes", revising), None
     if revising and is_yes(text):
         return Approval(reason="revision_in_progress"), None
     match classify(text):
@@ -236,12 +238,15 @@ def decide(
 
 
 def approve_if_pending(
-    post_id: str, pending: list[Post], revising: frozenset[str] = frozenset()
+    post_id: str,
+    pending: list[Post],
+    source: ApprovalSource,
+    revising: frozenset[str] = frozenset(),
 ) -> Approval:
     if post_id in revising:
         return Approval(reason="revision_in_progress")
     if any(post.id == post_id for post in pending):
-        return Approval(post_id=post_id)
+        return Approval(post_id=post_id, source=source)
     return Approval(reason="post_not_pending")
 
 

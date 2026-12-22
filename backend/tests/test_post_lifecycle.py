@@ -148,15 +148,34 @@ async def test_replacing_a_post_retires_it_from_the_pending_list() -> None:
     assert await lifecycle.pending_post(SENDER, "p1") is None
 
 
-async def test_retire_only_touches_a_post_that_is_still_pending() -> None:
+async def new_version(lifecycle: PostLifecycle, post_id: str) -> Post:
+    post = Post(post_id, SENDER, [PostImage("/media/new.jpg", b"jpeg")], "Otra", "generating")
+    await lifecycle.add(post)
+    return post
+
+
+async def test_a_delivered_post_waits_for_approval_and_retires_only_a_pending_one() -> None:
     lifecycle, [pending, busy] = await lifecycle_with("p1", "p2")
     await approve_and_publish(lifecycle, busy)
+    first, second = await new_version(lifecycle, "n1"), await new_version(lifecycle, "n2")
 
-    assert await lifecycle.retire(SENDER, "p1") is True
-    assert pending.status == "replaced"
-    assert await lifecycle.retire(SENDER, "p2") is False
-    assert busy.status == "publishing"
-    assert await lifecycle.retire(SENDER, "nope") is False
+    assert await lifecycle.pending(SENDER) == [pending]
+    assert await lifecycle.deliver(SENDER, "n1", "p1") is True
+    assert await lifecycle.deliver(SENDER, "n2", "p2") is False
+
+    assert (pending.status, busy.status) == ("replaced", "publishing")
+    assert await lifecycle.pending(SENDER) == [first, second]
+
+
+async def test_a_post_being_sent_is_neither_listed_nor_approvable() -> None:
+    lifecycle, _ = await lifecycle_with()
+    post = await new_version(lifecycle, "n1")
+
+    assert await lifecycle.all(SENDER) == []
+    await lifecycle.approve(SENDER, "n1")
+    assert post.status == "generating"
+    await lifecycle.drop(SENDER, "n1")
+    assert await lifecycle.get(SENDER, "n1") is None
 
 
 async def test_a_revision_or_video_starts_only_from_a_pending_post() -> None:
@@ -487,7 +506,9 @@ async def test_the_revised_post_is_retired_when_its_new_version_arrives() -> Non
     lifecycle, [post] = await lifecycle_with("p1")
     await lifecycle.begin_revision(SENDER, "p1")
 
-    assert await lifecycle.retire(SENDER, "p1")
+    await new_version(lifecycle, "n1")
+
+    assert await lifecycle.deliver(SENDER, "n1", "p1")
 
     assert post.status == "replaced"
     assert not await lifecycle.cancel_revision(SENDER, "p1")

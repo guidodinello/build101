@@ -86,9 +86,8 @@ class VideoMaker:
             return source
         if source.video is not None:
             return {"error": "already_video"}
-        return self._start(
-            sender, source.source_photos, source.caption, args.direction, channel, notify
-        )
+        photos = await self._posts.photos(source)
+        return self._start(sender, photos, source.caption, args.direction, channel, notify)
 
     def remake(self, post: Post, channel: ChannelPort, notify: Notify) -> dict[str, Any]:
         """Another video from the same request as `post` ([Sí, otro] after [Descartar])."""

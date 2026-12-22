@@ -20,6 +20,7 @@ from app.jobs.setup import build_job_runner
 from app.llm.ledger import get_ledger
 from app.log_redaction import RedactAccessLog, RedactQueryTokens
 from app.media.public import router as media_router
+from app.posts.recovery import build_post_recovery
 
 # uvicorn configures only its own loggers; without this, `app.*` INFO lines are dropped.
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-8s %(name)s — %(message)s")
@@ -54,10 +55,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if sessions:
         ledger.open()
         background.start_service(ledger.run(sessions), "agent run ledger")
+    recovery = build_post_recovery(get_settings())
+    if recovery:
+        # Before the first webhook: a tap must not find a publish that died with the last process
+        await recovery.at_boot()
+        background.start_service(recovery.run(), "post recovery")
     yield
     if runner:
         runner.stop()
     ledger.stop()
+    if recovery:
+        recovery.stop()
     await background.drain(get_settings().shutdown_timeout_s)
     if sessions:
         # What the work the drain waited for recorded after the ledger's last write

@@ -9,6 +9,7 @@ import httpx
 from app.config import get_settings
 
 ASSETS_BUCKET = "assets"
+RENDERS_BUCKET = "renders"  # private: `/media/{token}.jpg` serves it (ADR 0038)
 REQUEST_TIMEOUT_S = 30.0
 HTTP_NOT_FOUND = 404
 HTTP_BAD_REQUEST = 400

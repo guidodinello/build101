@@ -310,7 +310,7 @@ async def test_a_photo_event_that_fails_after_a_post_started_keeps_the_post_in_t
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        "app.posts.maker.uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=POST_ID * 2))
+        "app.posts.maker.uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=POST_ID))
     )
     model = ScriptedModel(replies=[CREATE], fail_after=1)
     gate, channel = asyncio.Event(), FakeChannel()
