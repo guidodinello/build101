@@ -164,7 +164,8 @@ POST /v1/posts
 {
   "content": "<caption + hashtags>",
   "mediaItems": [{"type": "image", "url": "https://<supabase>/storage/v1/object/public/renders/<id>.jpg"}],
-  "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>"}],
+  "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>",
+                 "platformSpecificData": {"isAiGenerated": true}}],  # designed Posts only (ADR 0037)
   "publishNow": true
   // or: "scheduledFor": "2026-10-21T19:00:00", "timezone": "America/Montevideo"
 }
@@ -184,12 +185,15 @@ POST /v1/posts
   "content": "<caption + hashtags>",
   "mediaItems": [{"type": "image", "url": "https://<supabase>/storage/v1/object/public/renders/<business_id>/<post_id>-r<rev>-s1.jpg"},
                  {"type": "image", "url": "...-s2.jpg"}, ...],
-  "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>"}],
+  "platforms": [{"platform": "instagram", "accountId": "<provider_account_id>",
+                 "platformSpecificData": {"isAiGenerated": true}}],  # designed Posts only (ADR 0037)
   "publishNow": true
 }
 ```
 
 A designed Post's text lives in its pixels, so each image item also carries `altText` (`PublishMedia.alt_texts`, max 1000 chars): the Slide headline, prefixed "Diapositiva N: " on a carousel; photos as they are send none ([Zernio OpenAPI `MediaItem.altText`](https://docs.zernio.com/api/openapi), read 2026-10-23; audit [GAP-5](../research/audit-2026-10/cross-cutting-gaps.md#gap-5-published-posts-have-no-alt-text-and-carousel-text-is-baked-into-the-images)).
+
+A designed Post also sends `platformSpecificData.isAiGenerated: true` on its Instagram target, so Instagram shows its AI label; photos as they are don't ([ADR 0037](../decisions/0037-ai-label-on-designed-posts.md)). **Not verified live.**
 
 Zernio's Instagram page says carousels take up to 10 items and are cropped to the first item's ratio ([Zernio Instagram](https://docs.zernio.com/platforms/instagram), [research](../research/media-uploads.md#publishing-video-and-carousels-zernio-instagram)); every slide is 1080×1350, so nothing is cropped. **Not verified:** that several `mediaItems` without any other field publish as a carousel, and that it works with our public `renders` URLs. Test one carousel publish on the demo IG before relying on it (T55).
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from datetime import datetime
+from typing import Literal
 
 import pytest
 
@@ -157,6 +158,21 @@ async def test_a_designed_carousel_sends_each_headline_as_alt_text() -> None:
 
     [call] = rig.publisher.calls
     assert call["media"].alt_texts == ["Diapositiva 1: Roble macizo", "Diapositiva 2: Hecha a mano"]
+
+
+@pytest.mark.parametrize("slides", [1, 2])
+@pytest.mark.parametrize(("style", "labeled"), [("design", True), ("photos", False)])
+async def test_only_a_designed_post_carries_the_ai_label(
+    slides: int, style: Literal["photos", "design"], labeled: bool
+) -> None:
+    rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]))
+    rig.add_post("p1", slides=slides).style = style
+
+    await rig.say("publicalo")
+    await rig.finish()
+
+    [call] = rig.publisher.calls
+    assert call["media"].ai_generated is labeled
 
 
 async def test_photos_as_they_are_send_no_alt_text() -> None:

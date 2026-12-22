@@ -237,9 +237,14 @@ class PostPublisher:
             )
         urls = [self._public_base_url + image.path for image in post.images]
         alt_texts = _alt_texts(post)
+        ai_generated = post.style == "design"  # AI-made scenes: Instagram labels it (ADR 0037)
         if post.format == "image":
-            return PublishMedia(format="image", url=urls[0], alt_texts=alt_texts)
-        return PublishMedia(format="carousel", urls=urls, alt_texts=alt_texts)
+            return PublishMedia(
+                format="image", url=urls[0], alt_texts=alt_texts, ai_generated=ai_generated
+            )
+        return PublishMedia(
+            format="carousel", urls=urls, alt_texts=alt_texts, ai_generated=ai_generated
+        )
 
     async def _attempt(self, post: Post, account_id: str) -> PublishResult:
         """Publish with the same idempotency key every time, so a retry can't post twice.

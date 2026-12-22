@@ -55,3 +55,4 @@ When an ADR is superseded, set its Status to `superseded`, add `- Superseded by:
 | [0034](0034-zod-api-response-schemas.md) | Check backend responses in the frontend with Zod schemas | proposed | 2026-10-19 |
 | [0035](0035-art-director-design-rules-and-design-critic.md) | The Art Director designs with rules, layout knobs and brand fonts, and a Design Critic reviews every rendered carousel (amends 0029) | proposed | 2026-10-25 |
 | [0036](0036-license-agpl-3.md) | License the repository under AGPL-3.0 | accepted | 2026-10-26 |
+| [0037](0037-ai-label-on-designed-posts.md) | Designed Posts carry Instagram's AI label | proposed | 2026-12-22 |
