@@ -166,7 +166,11 @@ class Turns:
         return reply
 
     async def note_sent(self, sender: str, message_id: str) -> None:
-        await self._lifecycle.note_sent(sender, message_id)
+        try:
+            await self._lifecycle.note_sent(sender, message_id)
+        except SQLAlchemyError:
+            # The Owner has the message; without this only a yes by reaction isn't understood.
+            logger.warning("the sent question was not kept for %s", mask(sender), exc_info=True)
 
     async def reaction(
         self, sender: str, emoji: str | None, target_message_id: str | None, channel: ChannelPort

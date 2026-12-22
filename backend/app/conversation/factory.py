@@ -19,7 +19,9 @@ from app.llm.client import ChatModel, GeminiChat, StructuredModel
 from app.llm.factory import build_structured
 from app.llm.ledger import MeteredChat, get_ledger
 from app.media.public import PublicImages, PublicVideos
+from app.posts.approval_context import DbApprovalContexts
 from app.posts.critic import DesignCritic
+from app.posts.db_store import DbPosts
 from app.posts.drafts import PostDrafter
 from app.posts.lifecycle import PostLifecycle
 from app.posts.maker import POST_DEADLINE_S, PostMaker
@@ -31,7 +33,7 @@ from app.publishing.base import PublisherPort
 from app.publishing.mock import MOCK_ACCOUNT_ID
 from app.rendering.base import RendererPort
 from app.rendering.factory import build_renderer
-from app.storage import get_storage
+from app.storage import StoragePort, get_storage
 from app.transcription.factory import build_transcriber
 from app.videogen.base import VideoGenPort
 from app.videogen.factory import build_video_gen
@@ -91,6 +93,8 @@ class ChatParts:
     keeper: PhotoKeeper | None = None
     compactor: Compactor | None = None
     sessions: async_sessionmaker[AsyncSession] | None = None
+    # With `sessions`: Posts and what the Owner was asked about them outlive a restart.
+    storage: StoragePort | None = None
     # None while VIDEO_GEN_ENABLED is off: no maker, so no tool and no Veo call (ADR 0033).
     video_gen: VideoGenPort | None = None
     photo_debounce_s: float = PHOTO_DEBOUNCE_S
@@ -127,8 +131,12 @@ def build_chat(parts: ChatParts) -> Chat:
     Nothing here is late-bound: the makers get `notify` with each call (ADR 0026), so building
     the graph in any order can't leave a maker unable to tell the Owner.
     """
-    photos, store = InMemoryPhotos(), InMemoryPosts()
-    lifecycle = PostLifecycle(store)
+    photos, videos = InMemoryPhotos(), InMemoryPosts()
+    lifecycle = PostLifecycle(videos)
+    if parts.sessions and parts.storage:
+        stored = DbPosts(parts.sessions, parts.storage, videos)
+        lifecycle = PostLifecycle(stored, DbApprovalContexts(parts.sessions))
+        parts.images.serve_from(stored.image)
     knowledge = parts.knowledge or LocalKnowledge(parts.notes, parts.history)
     background = parts.background
     posts = PostMaker(
@@ -147,7 +155,7 @@ def build_chat(parts: ChatParts) -> Chat:
         deadline_s=parts.post_deadline_s,
     )
     public_videos = parts.videos
-    public_videos.serve_from(store.video)
+    public_videos.serve_from(videos.video)
     publishing = PostPublisher(
         parts.publisher,
         lifecycle,
@@ -291,6 +299,7 @@ def build_conversation(
                     library=BrandLibrary(sessions, storage) if sessions and storage else None,
                     keeper=PhotoKeeper(model, sessions, storage),
                     sessions=sessions,
+                    storage=storage,
                     video_gen=build_video_gen(settings),
                     videos=videos,
                     shared_account=shared_account,

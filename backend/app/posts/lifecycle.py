@@ -2,6 +2,7 @@
 
 Allowed moves (ADR 0007 keeps the publisher behind the Owner's explicit approval):
 
+    generating -> pending_approval               (it reached the Owner)
     pending_approval -> approved -> publishing   ([Aprobar], then [Publicar ahora])
     pending_approval | approved -> publishing    (the Owner's words: a plain "subilo")
     publishing -> published | failed | publish_pending
@@ -12,9 +13,10 @@ Allowed moves (ADR 0007 keeps the publisher behind the Owner's explicit approval
     discarded -> replaced                                ([Sí, otro] made another video)
     failed -> publishing   ([Reintentar])
 
-Nothing else calls `PostStore.move`, the one write of a Post's status, and the publisher takes only
-an `ApprovedPost`, which only this module mints. A move names the statuses it may start from and the
-store checks them as it writes, so two concurrent approvals can't both start a publish.
+Nothing else calls `PostStore.move` or `deliver`, the writes of a Post's status, and the publisher
+takes only an `ApprovedPost`, which only this module mints. A move names the statuses it may start
+from and the store checks them as it writes, so two concurrent approvals can't both start a
+publish. The one exception is `DbPosts.recover`, which settles what a dead process left halfway.
 
 The Approval inputs (`listed`, `offered`, `has_photos`) live here too, so the
 chat asks "what may this message publish?" instead of computing it.
@@ -22,12 +24,28 @@ chat asks "what may this message publish?" instead of computing it.
 
 import logging
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import Any, Unpack
 
 from app.conversation.approval import YES_EMOJI, Approval, Offer, decide, publish_offer
 from app.conversation.photos import Photo
 
-from .store import APPROVABLE, BUSY, InMemoryPosts, Post, PostChanges, PostStatus, PostStore
+from .approval_context import (
+    ApprovalContext,
+    ApprovalContexts,
+    InMemoryApprovalContexts,
+    delivered,
+)
+from .store import (
+    APPROVABLE,
+    BUSY,
+    ApprovalSource,
+    InMemoryPosts,
+    Post,
+    PostChanges,
+    PostStatus,
+    PostStore,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +66,8 @@ class ApprovedPost:
 
     post: Post
     allowed: frozenset[PostStatus]  # the statuses this approval may start a publish from
+    # Set when this message is the approval; None when it was given and stored before.
+    source: ApprovalSource | None
     _mint: object = field(repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -61,13 +81,12 @@ class PostLifecycle:
     Callers never touch the `PostStore` behind it, so where Posts are kept is not their concern.
     """
 
-    def __init__(self, store: PostStore | None = None) -> None:
+    def __init__(
+        self, store: PostStore | None = None, contexts: ApprovalContexts | None = None
+    ) -> None:
         self._store = store or InMemoryPosts()
-        # Set when "subilo" met several pending posts: the ids of the numbered list the Owner was
-        # shown, which the next turn may name by number.
-        self._listed: dict[str, list[str]] = {}
-        # The post the assistant's last message asked to publish, which a bare "sí" approves.
-        self._offered: dict[str, Offer] = {}
+        # What the Owner was last shown or asked, which decides what "sí" or "la segunda" means.
+        self._contexts = contexts or InMemoryApprovalContexts()
 
     # Reading
 
@@ -79,6 +98,13 @@ class PostLifecycle:
 
     async def all(self, sender: str) -> list[Post]:
         return await self._store.all(sender)
+
+    async def images(self, post: Post) -> list[bytes]:
+        return await self._store.images(post)
+
+    async def photos(self, post: Post) -> list[Photo]:
+        """The photos the post was made from, for another version of it."""
+        return await self._store.photos(post)
 
     async def pending(self, sender: str) -> list[Post]:
         """The posts "subilo" can publish, oldest first: the numbering the Owner sees."""
@@ -108,7 +134,14 @@ class PostLifecycle:
 
     async def approve(self, sender: str, post_id: str) -> Post | None:
         """[Aprobar]: the tap is the approval, and only of a post still waiting for it."""
-        return await self._store.move(sender, post_id, AWAITING, "approved")
+        return await self._store.move(
+            sender,
+            post_id,
+            AWAITING,
+            "approved",
+            approved_at=datetime.now(UTC),
+            approval_source="button",
+        )
 
     async def discard(self, sender: str, post_id: str) -> Post | None:
         return await self._store.move(sender, post_id, APPROVABLE, "discarded")
@@ -129,12 +162,16 @@ class PostLifecycle:
             post.sender, post.id, RETIRABLE | DISCARDED, "replaced", before_revision=None
         )
 
-    async def retire(self, sender: str, post_id: str) -> bool:
-        """`replace` for the post a remake replaces, if it is still pending or being revised."""
-        return (
-            await self._store.move(sender, post_id, RETIRABLE, "replaced", before_revision=None)
-            is not None
-        )
+    async def deliver(self, sender: str, post_id: str, replaces: str | None = None) -> bool:
+        """The post reached the Owner, so it may be approved; the one it `replaces` no longer may.
+
+        False if there was nothing to replace, or it was no longer pending or being revised.
+        """
+        return await self._store.deliver(sender, post_id, replaces, RETIRABLE)
+
+    async def drop(self, sender: str, post_id: str) -> None:
+        """The post didn't reach the Owner: nothing may list it or approve it."""
+        await self._store.drop(sender, post_id)
 
     async def begin_revision(self, sender: str, post_id: str) -> bool:
         """Lock a pending post while its new version is made: no path may approve it (BUG-3).
@@ -184,21 +221,21 @@ class PostLifecycle:
             if approval.pending:
                 result["pending"] = approval.pending
             return result
-        return ApprovedPost(post, APPROVABLE, _MINT)
+        return ApprovedPost(post, APPROVABLE, approval.source, _MINT)
 
     async def authorize_tap(self, sender: str, post_id: str) -> ApprovedPost | None:
         """[Publicar ahora]: the post was approved with [Aprobar], and that was the approval."""
         post = await self.get(sender, post_id)
         if post is None or post.status != "approved":
             return None
-        return ApprovedPost(post, frozenset({"approved"}), _MINT)
+        return ApprovedPost(post, frozenset({"approved"}), None, _MINT)
 
     async def authorize_retry(self, sender: str, post_id: str) -> ApprovedPost | None:
         """[Reintentar] after a definite failure."""
         post = await self.get(sender, post_id)
         if post is None or post.status != "failed":
             return None
-        return ApprovedPost(post, frozenset({"failed"}), _MINT)
+        return ApprovedPost(post, frozenset({"failed"}), None, _MINT)
 
     async def begin_publish(self, approved: ApprovedPost) -> Post | None:
         """Busy before the task starts, so a second "subilo" finds the post taken.
@@ -206,12 +243,12 @@ class PostLifecycle:
         None if the post's status changed since it was authorized: nothing may be published.
         """
         post = approved.post
+        approval: PostChanges = {}
+        if approved.source is not None:
+            approval = {"approved_at": datetime.now(UTC), "approval_source": approved.source}
+        # With the status, before the provider is called: no publish without its Approval on record
         return await self._store.move(
-            post.sender,
-            post.id,
-            approved.allowed,
-            "publishing",
-            publish_attempts=post.publish_attempts + 1,
+            post.sender, post.id, approved.allowed, "publishing", count_attempt=True, **approval
         )
 
     async def published(
@@ -256,18 +293,16 @@ class PostLifecycle:
         """
         posts = await self._store.all(sender)
         pending = [post for post in posts if post.status in APPROVABLE]
+        context = await self._contexts.get(sender)
         approval, listed = decide(
             words,
             pending,
-            self._listed.get(sender),
+            context.listed,
             has_photos=attached or bool(photos_after(recent_photos, pending)),
-            offered=self._offered.get(sender),
+            offered=context.offered,
             revising=frozenset(post.id for post in posts if post.status == "revising"),
         )
-        if listed:
-            self._listed[sender] = listed
-        else:
-            self._listed.pop(sender, None)
+        await self._save(sender, context, replace(context, listed=tuple(listed or ())))
         return approval
 
     async def note_reply(self, sender: str, text: str, post_id: str | None = None) -> None:
@@ -278,15 +313,20 @@ class PostLifecycle:
         pending = [post.id for post in await self.pending(sender)]
         target = post_id or (pending[0] if len(pending) == 1 else None)
         offer = publish_offer(text)
+        offered = None
         if target in pending and offer != "none":
-            self._offered[sender] = Offer(target, later=offer == "approve_later")
-        else:
-            self._offered.pop(sender, None)
+            offered = Offer(target, later=offer == "approve_later")
+        context = await self._contexts.get(sender)
+        await self._save(sender, context, replace(context, offered=offered))
 
     async def note_sent(self, sender: str, message_id: str) -> None:
         """Bind the publish question to the exact WhatsApp message that was delivered."""
-        if offer := self._offered.get(sender):
-            self._offered[sender] = replace(offer, message_id=message_id)
+        context = await self._contexts.get(sender)
+        await self._save(sender, context, delivered(context, message_id))
+
+    async def _save(self, sender: str, before: ApprovalContext, after: ApprovalContext) -> None:
+        if after != before:
+            await self._contexts.save(sender, after)
 
     async def reaction_approval(
         self,
@@ -296,7 +336,7 @@ class PostLifecycle:
         recent_photos: list[Photo],
     ) -> Approval:
         """A yes reaction approves only the Post asked about in that exact delivered message."""
-        offer = self._offered.get(sender)
+        offer = (await self._contexts.get(sender)).offered
         if (
             offer is None
             or emoji not in YES_EMOJI
@@ -315,7 +355,7 @@ class PostLifecycle:
             recent_photos, pending
         ):
             return Approval()
-        return Approval(post_id=offer.post_id)
+        return Approval(post_id=offer.post_id, source="reaction")
 
 
 def photos_after(photos: list[Photo], pending: list[Post]) -> list[Photo]:

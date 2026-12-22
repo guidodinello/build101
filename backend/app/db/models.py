@@ -7,10 +7,10 @@ here when a task starts writing it.
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Identity, Numeric, func
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Identity, Numeric, Text, func
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -42,6 +42,8 @@ class Business(Base):
     onboarding_data: Mapped[dict[str, Any]] = mapped_column(server_default="{}")
     conversation_state: Mapped[dict[str, Any]] = mapped_column(server_default="{}")
     conversation_summary: Mapped[str | None]
+    # What a bare "sí" or "la segunda" means now (`posts/approval_context.py`)
+    approval_context: Mapped[dict[str, Any] | None]
     # When the Owner last wrote: WhatsApp takes free-form messages only within 24 h of it (#204).
     last_inbound_at: Mapped[datetime | None]
     channel: Mapped[str] = mapped_column(server_default="whatsapp")
@@ -204,6 +206,55 @@ class PilotSender(Base):
 
     phone: Mapped[str] = mapped_column(primary_key=True)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class PostRow(Base):
+    """An image Post or Carousel sent to the Owner. `posts/db_store.py` is its only writer: a
+    status changes on `PostLifecycle`'s word (ADR 0007), and the table's checks refuse one past the
+    Approval without `approved_at` and `approval_source`."""
+
+    __tablename__ = "posts"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id"))
+    origin: Mapped[str]
+    format: Mapped[str]
+    brief: Mapped[str]
+    status: Mapped[Any] = mapped_column(Text)  # a PostStatus
+    caption: Mapped[str | None]
+    style: Mapped[Literal["photos", "design"]] = mapped_column(Text)
+    slide_count: Mapped[int | None]
+    with_logo: Mapped[bool]
+    candidate_asset_ids: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUID(as_uuid=True)))
+    image_brief: Mapped[dict[str, Any] | None]
+    publish_attempts: Mapped[int] = mapped_column(server_default="0")
+    before_revision: Mapped[Any] = mapped_column(Text)  # a PostStatus, or null
+    approved_at: Mapped[datetime | None]
+    approval_source: Mapped[Any] = mapped_column(Text)  # an ApprovalSource, or null
+    published_at: Mapped[datetime | None]
+    external_post_id: Mapped[str | None]
+    permalink: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now())
+
+
+class PostSlideRow(Base):
+    """One image of a Post, in order; only a design has text, a prompt and a scene."""
+
+    __tablename__ = "post_slides"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    post_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("posts.id"))
+    revision: Mapped[int]
+    idx: Mapped[int]
+    role: Mapped[str | None]
+    text: Mapped[dict[str, Any] | None]  # a SlideCopy
+    prompt: Mapped[str | None]
+    image_path: Mapped[str]
+    provider: Mapped[str | None]
+    model: Mapped[str | None]
+    token: Mapped[str | None]
+    scene_path: Mapped[str | None]
 
 
 class AgentRun(Base):

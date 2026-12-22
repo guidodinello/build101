@@ -4,6 +4,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.background import BackgroundWork
 from app.channels.base import ChannelPort
@@ -53,7 +54,7 @@ class ApprovePostArgs(BaseModel):
 
 
 class PostPublisher:
-    """`approve_post` before the database: guards in code, then a background publish.
+    """`approve_post`: guards in code, then a background publish.
 
     The Owner's explicit approval is computed from their message (`approval.decide`), never by
     the model: only the post named by this turn's `Approval` can be published. The publish runs on
@@ -155,7 +156,12 @@ class PostPublisher:
             logger.exception("publishing post %s failed for %s", post.id, mask(post.sender))
             result = PublishResult(status="failed", error="unexpected error")
         await self._finish(post, result, channel, notify)
-        if pending := await self._posts.awaiting_outcome(post):
+        try:
+            pending = await self._posts.awaiting_outcome(post)
+        except SQLAlchemyError:
+            logger.exception("post %s: can't tell if it needs a follow-up", post.id)
+            return
+        if pending:
             self._start_follow_up(pending, account_id, channel, notify)
 
     def _start_follow_up(
@@ -185,11 +191,11 @@ class PostPublisher:
         try:
             for check, wait_s in enumerate(FOLLOW_UP_WAITS_S, start=1):
                 await self._sleep(wait_s)
-                current = await self._posts.awaiting_outcome(post)
-                if current is None:
-                    return
-                post = current
                 try:
+                    current = await self._posts.awaiting_outcome(post)
+                    if current is None:
+                        return
+                    post = current
                     result = await self._check(post, account_id)
                 except Exception as exc:
                     logger.warning("follow-up %d of post %s failed: %s", check, post.id, exc)
@@ -201,7 +207,9 @@ class PostPublisher:
                 if result.live:
                     live = result
                 if result.external_post_id:
-                    await self._posts.publish_pending(post, result.external_post_id)
+                    await self._record(
+                        post, self._posts.publish_pending(post, result.external_post_id)
+                    )
             if live is not None:
                 logger.info("post %s live, but no permalink after the last follow-up", post.id)
                 published = PublishResult(
@@ -210,7 +218,7 @@ class PostPublisher:
                 await self._finish(post, published, channel, notify)
                 return
             logger.warning("post %s still unconfirmed after the last follow-up", post.id)
-            await self._posts.unconfirmed(post)
+            await self._record(post, self._posts.unconfirmed(post))
             await notify(post.sender, PublishUnconfirmed(post.id), channel)
         finally:
             self._following.discard((post.sender, post.id))
@@ -227,7 +235,8 @@ class PostPublisher:
     def _serve(self, post: Post) -> None:
         """Keep the media served, however many images came after it: Instagram fetches it."""
         for image in post.images:
-            self._images.keep(image.path, image.data)
+            if image.data is not None:  # else `/media` reads it from storage
+                self._images.keep(image.path, image.data)
         if post.video is not None:
             self._videos.keep(post.video.path, post.video.data)
 
@@ -289,18 +298,29 @@ class PostPublisher:
         event: Event
         match result.status:
             case "published":
-                await self._posts.published(post, result.permalink, result.external_post_id)
+                await self._record(
+                    post,
+                    self._posts.published(post, result.permalink, result.external_post_id),
+                )
                 event = Published(post.id, result.permalink)
             case "failed":
-                await self._posts.failed(post)
+                await self._record(post, self._posts.failed(post))
                 event = PublishFailed(post.id)
             case _:  # pending (or scheduled): it may be live, so no failure and no re-publish
-                await self._posts.publish_pending(post, result.external_post_id)
+                await self._record(post, self._posts.publish_pending(post, result.external_post_id))
                 event = PublishPending(post.id)
         logger.info("post %s: %s (%s)", post.id, result.status, result.error or "ok")
         # The chat handler takes the sender's lock, so the Owner reads "lo subo" first and the
         # note lands after the turn that started this publish.
         await notify(post.sender, event, channel)
+
+    async def _record(self, post: Post, change: Awaitable[None]) -> None:
+        """Store an outcome. If the database fails the Owner still hears what happened, and the
+        post stays busy: `DbPosts.recover` makes it `publish_pending`, never publishable again."""
+        try:
+            await change
+        except SQLAlchemyError:
+            logger.exception("the outcome of post %s was not stored", post.id)
 
 
 def _alt_texts(post: Post) -> list[str]:

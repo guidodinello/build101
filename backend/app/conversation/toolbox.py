@@ -11,6 +11,7 @@ from app.posts.maker import PostMaker
 from app.posts.publish import PostPublisher
 from app.posts.store import Post
 from app.posts.video_maker import VideoMaker
+from app.storage import StorageError
 
 from .approval import CAPTION_START_CHARS, Approval
 from .brand import BrandFlow
@@ -71,7 +72,7 @@ class Toolbox:
         logger.debug("tool %s arguments: %s", call.name, call.arguments)
         try:
             result = await self._dispatch(call, sender, channel, notify, approval, owner_request)
-        except SQLAlchemyError:
+        except (SQLAlchemyError, StorageError):
             logger.warning("tool %s failed for %s", call.name, mask(sender), exc_info=True)
             result = {"error": "action_failed"}
         error = result.get("error")

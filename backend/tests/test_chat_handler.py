@@ -735,7 +735,7 @@ async def start_gated_post(
 ) -> tuple[Chat, BackgroundWork, FakeChannel, asyncio.Event]:
     """A design post asked for and generating: it is sent once the returned gate is set."""
     monkeypatch.setattr(
-        "app.posts.maker.uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=POST_ID * 2))
+        "app.posts.maker.uuid", SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=POST_ID))
     )
     gate, channel = asyncio.Event(), FakeChannel()
     chat, background = build(model, CountingImageGen(gate=gate))

@@ -50,12 +50,18 @@ class ChatHandler:
             case "reaction":
                 await mark_read(message.message_id, channel, typing=False)
                 async with self._history.lock(message.sender):
-                    await self._turns.reaction(
-                        message.sender,
-                        message.reaction_emoji,
-                        message.reaction_message_id,
-                        channel,
-                    )
+                    try:
+                        await self._turns.reaction(
+                            message.sender,
+                            message.reaction_emoji,
+                            message.reaction_message_id,
+                            channel,
+                        )
+                    except SQLAlchemyError:
+                        # Silent like any other reaction: most of them ask for nothing.
+                        logger.warning(
+                            "reaction failed for %s", mask(message.sender), exc_info=True
+                        )
                 return
             case "album":
                 return

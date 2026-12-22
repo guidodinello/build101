@@ -9,6 +9,7 @@ from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.agents.schemas import BrandBrain
 from app.background import BackgroundWork
@@ -32,7 +33,7 @@ from app.rendering.slides import render_slides
 from .critic import DesignCritic, Revision, changed, revise
 from .drafts import PostDrafter, PreviousPost
 from .lifecycle import PostLifecycle
-from .store import Post, PostImage, PostStatus
+from .store import Post, PostDesign, PostImage, PostStatus
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ class RenderedPost:
     text: str  # caption + hashtags, as the Owner receives it
     headlines: list[str]  # one per slide of a design; empty for photos as they are
     style_prompt: str | None = None  # a design's shared look, kept by its revisions
+    design: PostDesign | None = None  # what a new design was rendered from
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,30 +164,34 @@ class PostMaker:
             return {"error": "video_post"}
         if args.part == "images" and old.style == "photos":
             return {"error": "photos_as_they_are"}
+        photos = await self._posts.photos(old)
+        kept = await self._posts.images(old) if args.part == "caption" else None
+        if not photos and kept is None:
+            return {"error": "no_photos"}
         create = CreatePostArgs(
             brief=f"{old.brief}\nCambio: {args.change}",
-            asset_ids=[photo.id for photo in old.source_photos],
+            asset_ids=[photo.id for photo in photos],
             style=old.style,
             slide_count=old.slide_count,
             with_logo=old.with_logo,
             replaces=old.id,
         )
-        kept = [image.data for image in old.images] if args.part == "caption" else None
         remake = Remake(previous_post(old, change=args.change), kept)
-        return await self._start(
-            sender, create, old.source_photos, channel, notify, remake, needs_lock=True
-        )
+        return await self._start(sender, create, photos, channel, notify, remake, needs_lock=True)
 
     async def remake(self, post: Post, channel: ChannelPort, notify: Notify) -> dict[str, Any]:
         """Another post from the same request as `post` ([Sí, otro] after [Descartar])."""
+        photos = await self._posts.photos(post)
+        if not photos:
+            return {"error": "no_photos"}
         args = CreatePostArgs(
             brief=post.brief,
-            asset_ids=[photo.id for photo in post.source_photos],
+            asset_ids=[photo.id for photo in photos],
             style=post.style,
             slide_count=post.slide_count,
             with_logo=post.with_logo,
         )
-        return await self._start(post.sender, args, post.source_photos, channel, notify)
+        return await self._start(post.sender, args, photos, channel, notify)
 
     async def _start(
         self,
@@ -229,7 +235,7 @@ class PostMaker:
             self._designs_today[sender] = (today, designs_today + 1)
         for photo in photos:
             photo.used = True
-        post_id = uuid.uuid4().hex[:8]
+        post_id = uuid.uuid4().hex
         counted_on = today if generates else None
         with scoped(post_id=post_id):
             self._background.start(
@@ -282,10 +288,18 @@ class PostMaker:
                 if deadline.expired():
                     raise PostDeadline(f"over {self._deadline_s:.0f}s") from exc
                 raise
+            # Stored before it is sent: the Owner never gets buttons for a Post that isn't kept.
+            with timed(steps, "store"):
+                paths = [self._images.add(image) for image in post.images]
+                await self._keep(sender, post_id, args, photos, paths, post, remake)
             # Sending is never cut off halfway: once the images are ready, they all go out.
             with timed(steps, "send"):
-                await self._send(sender, post.images, post.text, channel, delivered)
-            await self._keep(sender, post_id, args, photos, delivered, post)
+                await self._send(sender, paths, post.text, channel, delivered)
+            replaced = await self._posts.deliver(sender, post_id, args.replaces)
+            if args.replaces and not replaced:
+                logger.info(
+                    "post %s replaces %s, which is not pending: ignored", post_id, args.replaces
+                )
             event = PostSent(
                 post_id,
                 len(post.images),
@@ -317,9 +331,7 @@ class PostMaker:
             )
             if counted_on is not None and not delivered:
                 self._give_back_design(sender, counted_on)
-            restored = bool(args.replaces) and await self._posts.cancel_revision(
-                sender, args.replaces
-            )
+            restored = await self._undo(sender, post_id, args.replaces)
             event = PostFailed(
                 post_id,
                 args.style,
@@ -340,6 +352,19 @@ class PostMaker:
         # After the guard is released, and outside the try: a failing notify must not report a
         # failed post that the Owner already has.
         await notify(sender, event, channel)
+
+    async def _undo(self, sender: str, post_id: str, replaces: str | None) -> bool:
+        """Forget the failed Post and unlock the one it was to replace: True if it was locked.
+
+        The database may be what failed, and the Owner must hear about it either way.
+        `DbPosts.recover` settles what this couldn't.
+        """
+        try:
+            await self._posts.drop(sender, post_id)
+            return bool(replaces) and await self._posts.cancel_revision(sender, replaces)
+        except SQLAlchemyError:
+            logger.warning("undoing post %s failed", post_id, exc_info=True)
+            return False
 
     def _give_back_design(self, sender: str, day: date) -> None:
         """A design that never reached the Owner doesn't use up one of their daily designs."""
@@ -400,7 +425,13 @@ class PostMaker:
         if remake is not None and remake.images is not None:
             with timed(steps, "copy"):
                 copy = await self._drafter.recaption(
-                    references, remake.previous, brand, notes, prices, products
+                    # Photos that weren't kept: the images show the same products
+                    references or remake.images,
+                    remake.previous,
+                    brand,
+                    notes,
+                    prices,
+                    products,
                 )
             return RenderedPost(
                 remake.images,
@@ -455,8 +486,9 @@ class PostMaker:
             revision = await reviewed(self._critic, copy, brief, rendered) if self._critic else None
             if revision is not None:
                 try:
+                    fixed = scenes
                     if revision.new_scenes:
-                        scenes = await generator.redo(
+                        fixed = await generator.redo(
                             copy,
                             revision.brief,
                             references,
@@ -464,8 +496,13 @@ class PostMaker:
                             revision.new_scenes,
                             slide_references,
                         )
-                    rendered = await render_slides(
-                        self._renderer, copy, revision.brief, scenes, brand, logo
+                    # Together, once rendered: what is stored is what the Owner sees
+                    rendered, scenes, brief = (
+                        await render_slides(
+                            self._renderer, copy, revision.brief, fixed, brand, logo
+                        ),
+                        fixed,
+                        revision.brief,
                     )
                 except (ImageGenError, RendererError):
                     logger.exception(
@@ -476,6 +513,7 @@ class PostMaker:
             post_text(copy.caption, copy.hashtags),
             headlines=[slide.headline for slide in copy.slides],
             style_prompt=style_prompt,
+            design=PostDesign(copy, brief, scenes),
         )
 
     async def _keep(
@@ -486,8 +524,10 @@ class PostMaker:
         photos: list[Photo],
         paths: list[str],
         post: RenderedPost,
+        remake: Remake | None,
     ) -> None:
-        """Store the sent post for approval, and retire the one it remakes."""
+        """Store the post about to be sent; `deliver` makes it approvable once it was."""
+        keeps_images = remake is not None and remake.images is not None
         images = [PostImage(path, data) for path, data in zip(paths, post.images, strict=True)]
         await self._posts.add(
             Post(
@@ -495,6 +535,7 @@ class PostMaker:
                 sender,
                 images,
                 post.text,
+                "generating",
                 brief=args.brief,
                 style=args.style,
                 slide_count=args.slide_count,
@@ -502,19 +543,15 @@ class PostMaker:
                 source_photos=photos,
                 headlines=post.headlines,
                 style_prompt=post.style_prompt,
+                design=post.design,
+                images_from=args.replaces if keeps_images else None,
             )
         )
-        if args.replaces is None:
-            return
-        if not await self._posts.retire(sender, args.replaces):
-            logger.info(
-                "post %s replaces %s, which is not pending: ignored", post_id, args.replaces
-            )
 
     async def _send(
         self,
         sender: str,
-        images: list[bytes],
+        paths: list[str],
         caption: str,
         channel: ChannelPort,
         delivered: list[str],
@@ -524,15 +561,14 @@ class PostMaker:
         Appends the public path of each image to `delivered` once WhatsApp took it, so a send
         that fails halfway still shows what reached the Owner.
         """
-        count = len(images)
+        count = len(paths)
         numbers = [
             messages_es.carousel_slide(n, count) if count > 1 else "" for n in range(1, count + 1)
         ]
         first = f"{numbers[0]}\n\n{caption}".strip()
         text_fits = len(first) <= WHATSAPP_CAPTION_MAX
         captions = [first if text_fits else numbers[0], *numbers[1:]]
-        for image, image_caption in zip(images, captions, strict=True):
-            path = self._images.add(image)
+        for path, image_caption in zip(paths, captions, strict=True):
             await channel.send_image(
                 sender, self._public_base_url + path, caption=image_caption or None
             )

@@ -2,8 +2,8 @@
 
 Each tap does its work in code and returns the event the orchestrator answers (ADR 0026), with
 the next buttons attached by `outbound.buttons`. An unknown action, or one the entity's state
-doesn't allow, is a `StaleButton`. Posts still live in memory (T56, T57) and the Brand Brain in
-the database; `PostLifecycle` owns every state change (T19 moves the posts).
+doesn't allow, is a `StaleButton`. `PostLifecycle` owns every state change
+of a Post.
 """
 
 import logging
@@ -20,6 +20,7 @@ from app.posts.lifecycle import PostLifecycle
 from app.posts.maker import PostMaker
 from app.posts.publish import PostPublisher
 from app.posts.video_maker import VideoMaker
+from app.storage import StorageError
 
 from .brand import BrandFlow
 from .events import (
@@ -87,7 +88,7 @@ class ButtonRouter:
         else:
             try:
                 event = await handler(sender, entity, channel, notify)
-            except SQLAlchemyError:
+            except (SQLAlchemyError, StorageError):
                 # Like the chat's own database calls: answer rather than drop the tap.
                 logger.warning("button %s failed for %s", button_id, mask(sender), exc_info=True)
                 event = ActionFailed()

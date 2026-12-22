@@ -1,24 +1,47 @@
+import logging
+import re
 import secrets
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import cache
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.storage import StorageError
 
 MAX_IMAGES = 200  # about 40 MB of post JPEGs
 MAX_VIDEOS = 20  # clips run to several MB each
+TOKEN = re.compile(r"[A-Za-z0-9_-]{32}")  # secrets.token_urlsafe(24)
+
+logger = logging.getLogger(__name__)
 
 
 class PublicImages:
     """Generated JPEGs served at unguessable paths so WhatsApp can fetch them by link.
 
-    In memory until T17 uploads them to the Supabase `renders` bucket; lost on restart.
+    The newest are in memory. With the database, `serve_from` finds the rest in the private
+    `renders` bucket, so a link works for as long as its Post exists (ADR 0038).
     """
 
     def __init__(self, max_images: int = MAX_IMAGES) -> None:
         self._max_images = max_images
         self._images: OrderedDict[str, bytes] = OrderedDict()
+        self._stored: Callable[[str], Awaitable[bytes | None]] | None = None
+
+    def serve_from(self, stored: Callable[[str], Awaitable[bytes | None]]) -> None:
+        """Where to read, by token, an image that is no longer in memory."""
+        self._stored = stored
+
+    async def find(self, token: str) -> bytes | None:
+        data = self.get(token)
+        # Anyone can call the route: only something shaped like a token is worth a query
+        if data is None and self._stored is not None and TOKEN.fullmatch(token):
+            data = await self._stored(token)
+            if data is not None:  # WhatsApp asks twice: HEAD, then GET
+                self.keep(f"/media/{token}.jpg", data)
+        return data
 
     def add(self, data: bytes) -> str:
         """Store a JPEG and return its path, relative to the backend's public URL."""
@@ -102,7 +125,11 @@ router = APIRouter()
 async def public_image(
     request: Request, token: str, images: Annotated[PublicImages, Depends(get_public_images)]
 ) -> Response:
-    data = images.get(token)
+    try:
+        data = await images.find(token)
+    except (SQLAlchemyError, StorageError) as exc:
+        logger.warning("a post image could not be read", exc_info=True)
+        raise HTTPException(status_code=503) from exc  # not 404: it exists, ask again
     if data is None:
         raise HTTPException(status_code=404)
     if request.method == "HEAD":

@@ -58,6 +58,7 @@ create table businesses (
   conversation_state jsonb not null default '{}',    -- {"awaiting": "post_feedback", "post_id": "..."}; the onboarding keys ("awaiting": "brand_correction", "resume_state") are written only by backend/app/onboarding/state.py
   conversation_summary text,                         -- the orchestrator's summary of the steps compacted out of conversation_steps (ADR 0030, migration 0003)
   channel            text not null default 'whatsapp',
+  approval_context   jsonb,                          -- what "sí" and "la segunda" refer to: {listed, offered} (#181, migration 0012)
   last_inbound_at    timestamptz,                    -- when the Owner last wrote: free-form WhatsApp messages only within 24 h of it (#204, migration 0011)
   plan               text not null default 'free',   -- future billing
   monthly_post_quota int  not null default 30,       -- future billing, not enforced
@@ -248,6 +249,13 @@ create table posts (
   image_path        text,                             -- in bucket 'renders': the picked variation (image Posts)
   image_url         text,                             -- public URL of the picked variation (image Posts)
   revision          int  not null default 0,
+  caption           text,                             -- caption + hashtags, as the Owner received it (migration 0012, like the next six)
+  style             text not null default 'photos',   -- photos as they are, or designed Slides (ADR 0029)
+  slide_count       int,                              -- as the Owner asked; null: one per photo
+  with_logo         boolean not null default false,
+  publish_attempts  int not null default 0,           -- a retry's idempotency key comes from it
+  before_revision   text,                             -- set while revising: the status it gets back
+  approval_source   text,                             -- button | text | yes | numbered | reaction (ADR 0007)
   scheduled_for     timestamptz,
   approved_at       timestamptz,
   published_at      timestamptz,
@@ -262,13 +270,21 @@ create table posts (
   constraint ck_posts_reel_has_video check (format <> 'reel' or video_asset_id is not null),
   constraint ck_posts_platform check (platform in ('instagram','facebook')),
   constraint ck_posts_status check (status in ('generating','pending_approval','revising','approved',
-    'publishing','scheduled','published','failed','discarded')),
+    'publishing','publish_pending','publish_unconfirmed','scheduled','published','failed','discarded',
+    'replaced')),
+  constraint ck_posts_style check (style in ('photos','design')),
+  constraint ck_posts_publish_attempts_not_negative check (publish_attempts >= 0),
+  constraint ck_posts_before_revision check (before_revision in ('pending_approval','approved')),
+  constraint ck_posts_approval_source check (approval_source in ('button','text','yes','numbered','reaction')),
+  constraint ck_posts_approval_source_has_date check (approval_source is null or approved_at is not null),
   constraint ck_posts_revision_non_negative check (revision >= 0),
-  -- approval is enforced in code too, but no writer may mark a post published or scheduled without it
+  -- approval is enforced in code too, but no writer may give a post a status past it without its date
   constraint ck_posts_approved_before_publish check (
-    status not in ('publishing','scheduled','published') or approved_at is not null)
+    status not in ('approved','publishing','publish_pending','publish_unconfirmed','scheduled',
+      'published','failed') or approved_at is not null)
 );
 create index ix_posts_business_id_status on posts (business_id, status);
+create index ix_posts_business_id_created_at on posts (business_id, created_at desc);
 create index ix_posts_plan_id on posts (plan_id);
 create index ix_posts_video_asset_id on posts (video_asset_id);
 create index ix_posts_offer_id on posts (offer_id);
@@ -304,18 +320,20 @@ create table post_variations (
   constraint ck_post_variations_n_positive check (n >= 1)
 );
 
--- Slides of a carousel Post (ADR 0022); a slide redo bumps posts.revision and copies the unchanged rows
+-- The images of a Post, in order (ADR 0022, ADR 0038); role, text, prompt and scene only for a design
 create table post_slides (
   id           uuid primary key default gen_random_uuid(),
   post_id      uuid not null constraint post_slides_post_id_fkey references posts(id) on delete cascade,
   revision     int  not null,
   idx          int  not null,                         -- 1-based slide position
-  role         text not null,
-  text         jsonb not null,                        -- SlideCopy
-  prompt       text not null,
+  role         text,
+  text         jsonb,                                 -- SlideCopy
+  prompt       text,
   image_path   text not null,                         -- in bucket 'renders', 1080x1350
-  image_url    text not null,
-  provider     text not null,
+  image_url    text,                                  -- unused: the link is /media/{token}.jpg
+  provider     text,
+  token        text,                                  -- unique; what /media/{token}.jpg looks up
+  scene_path   text,                                  -- in bucket 'renders': the text-free scene
   model        text,
   text_check   jsonb,                                 -- unused since ADR 0029 (text set by templates)
   created_at   timestamptz not null default now(),
@@ -423,7 +441,7 @@ create table agent_runs (
   error             text,
   created_at        timestamptz not null default now(),
   -- migration 0010 (#205)
-  post_id           text,                             -- no foreign key: Posts live in memory until #181
+  post_id           text,                             -- no foreign key: Reels live in memory, and a failed Post leaves no row
   service_tier      text,                             -- standard | flex | priority, as the provider reported it
   thought_tokens    int,
   image_size        text,                             -- 1K | 2K | 4K (image_gen)
@@ -450,6 +468,7 @@ create index ix_agent_runs_created_at on agent_runs (created_at);
 - **Agent runs** (T10, [#205](https://github.com/guidodinello/build101/issues/205)): every text call (Orchestrator, post drafter, Art Director, Design Critic, Asset Analyst, Brand Strategist, Conversation summarizer, Niche Analyst), every image call (`agent = 'image_gen'`) and every Veo clip (`agent = 'video_gen'`) writes one row, failed calls included (with `error` and no cost). `app/llm/ledger.py` wraps the ports where they are built, keeps the rows in memory and writes them in batches every 5 s, so an Owner's turn pays no database time; a failed write is logged and the batch dropped. The Business, job and Post come from where the work started (the Owner's message, the job, the Post), and an Orchestrator turn's Business is looked up from the sender's phone when the batch is written. Niche Report rows have no Business. `input` and `output` stay empty unless `AGENT_RUNS_CONTENT=true` (debug only: it copies the Owner's words and the model's answers). `cost_usd` is an estimate from the dated price table in `app/llm/prices.py`; a model or image size without a price there leaves it null, never 0.
 - **Reading the cost views**: `agent_run_costs_daily` and `agent_run_costs_monthly` give each Business's runs, failed runs, unpriced runs and `cost_usd` per day or month in the Business's `timezone` (Niche Report runs are not in them). `agent_run_costs_by_agent` gives runs, failures, cost and average latency per agent and model per UTC day. `agent_run_cache_hits` gives the share of input tokens Gemini served from its implicit cache per agent and model per UTC day. What a Business cost yesterday: `select cost_usd from agent_run_costs_daily where business_id = '...' and day = current_date - 1`. The Orchestrator's cache hit rate: `select day, cache_hit_rate from agent_run_cache_hits where agent = 'orchestrator' order by day desc`. Run them in the Supabase SQL editor; an `unpriced_runs` above 0 means a model is missing from the price table.
 - **Variations**: `generate_post` writes one `post_variations` row per generated image; picking one copies its path and URL to `posts.image_path` / `image_url` and sets `variation_n`. Approval ([ADR 0007](../decisions/0007-approve-every-post.md)) applies to the picked variation; for an image Post the publisher only ever reads `posts.image_url`. Image-service cost is logged in `agent_runs` with `agent = 'image_gen'`.
+- **Posts as built** ([#181](https://github.com/guidodinello/build101/issues/181), [ADR 0038](../decisions/0038-durable-posts-private-renders.md)): `posts/db_store.py` writes one `posts` row per version sent (a revision is a new Post at `revision = 0` that turns the old one `replaced`) and one `post_slides` row per image, the single image of an image Post included. `candidate_asset_ids` holds the photos it was made from, or none if one of them is not a Brand asset. `image_brief` holds the rendered `CarouselBrief`. Unused so far: `copy`, `title`, `image_path` / `image_url`, `reference_asset_ids`, `post_revisions` and `post_variations`. The next note describes the first design.
 - **Carousel slides** ([ADR 0022](../decisions/0022-carousels-in-mvp.md)): a carousel (`posts.format = 'carousel'`) has no Variations and leaves `posts.image_path` / `image_url` / `variation_n` null. `generate_post` writes one `post_slides` row per slide at `posts.revision`; `redo_slides` bumps the revision, writes the redone slides and copies the unchanged rows, so each revision is a complete carousel. The publisher reads the current revision's rows in `idx` order. Images are stored at `renders/{business_id}/{post_id}-r{revision}-s{idx}.jpg`. `text_check` stays null: since [ADR 0029](../decisions/0029-designed-slides-ai-scene-code-layout.md) the templates set the text, so there is nothing to check.
 - **Video frames**: the Asset Analyst saves the best frames of a video as `photo` assets with `derived_from_asset_id` and `frame_offset_ms` set, so the Art Director can use them like any photo.
 - **Build priority** ([ADR 0016](../decisions/0016-demo-scope-one-post.md)): the first migration creates the whole schema, including the Catalog, Offer, video and Reel columns from [ADR 0012](../decisions/0012-catalog-content-dashboard-reels.md), because a column costs nothing and a later migration mid-hackathon does. The Must scope only writes businesses, magic links, photos and logos (wizard and chat), Brand Brains, ad-hoc posts and the conversation tables; `products` holds the 1–5 wizard Products. The rest stays empty until its Could feature is built.
@@ -472,3 +491,4 @@ create index ix_agent_runs_created_at on agent_runs (created_at);
 | `0009` | The closed pilot (#186, audit SEC-4): `pilot_senders(phone pk, created_at)`, digits only (8 to 15), RLS on. The downgrade drops it |
 | `0010` | The agent run ledger ([#205](https://github.com/guidodinello/build101/issues/205), T10): `agent_runs.post_id`, `service_tier`, `thought_tokens`, `image_size`, `image_count`, `video_seconds` and `cost_usd`, an index on `created_at`, and the four cost views (`security_invoker`, so RLS still closes them to the Data API). Sets a 5 s `lock_timeout`. The downgrade drops the views, the index and the columns |
 | `0011` | The brand summary and WhatsApp's 24 h window ([#204](https://github.com/guidodinello/build101/issues/204), audit BUG-6): `businesses.last_inbound_at` (empty on every existing Business, which counts as outside the window until the Owner writes) and `brand_brains.summary_sent_at` (set to `created_at` on every existing version: those summaries went out when saved). Sets a 5 s `lock_timeout`. The downgrade drops both |
+| `0012` | Durable Posts ([#181](https://github.com/guidodinello/build101/issues/181), [ADR 0038](../decisions/0038-durable-posts-private-renders.md)): the columns, statuses and Approval checks above on `posts`, `token` and `scene_path` on `post_slides` (whose design-only columns become nullable), and `businesses.approval_context`. Sets a 5 s `lock_timeout`. The downgrade drops them; Posts with a status the old check doesn't know become `discarded` (`replaced`) or `published` (`publish_pending`, `publish_unconfirmed`), never one that can be published again |
