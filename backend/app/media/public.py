@@ -7,8 +7,8 @@ from functools import cache
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from sqlalchemy.exc import SQLAlchemyError
 
+from app.db.session import DB_ERRORS
 from app.storage import StorageError
 
 MAX_IMAGES = 200  # about 40 MB of post JPEGs
@@ -127,7 +127,7 @@ async def public_image(
 ) -> Response:
     try:
         data = await images.find(token)
-    except (SQLAlchemyError, StorageError) as exc:
+    except (*DB_ERRORS, StorageError) as exc:
         logger.warning("a post image could not be read", exc_info=True)
         raise HTTPException(status_code=503) from exc  # not 404: it exists, ask again
     if data is None:

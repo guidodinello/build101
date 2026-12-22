@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import uuid
+from collections import OrderedDict
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Unpack, override
@@ -33,6 +34,8 @@ JPEG = "image/jpeg"
 # Past any generation (POST_DEADLINE_S plus the send) or publish attempt: whatever still says it
 # is under way belongs to a process that died.
 STALE_AFTER = timedelta(minutes=15)
+# Posts whose photos are not all Brand assets yet, across Owners
+MAX_UNKEPT = 100
 
 
 class DbPosts(PostStore):
@@ -53,6 +56,9 @@ class DbPosts(PostStore):
         self._sessions = sessions
         self._storage = storage
         self._videos = videos or InMemoryPosts()
+        # A chat photo becomes a Brand asset once the Asset Analyst has read it, which a quick Post
+        # doesn't wait for, and never if that fails. Until then its Post is changed from here.
+        self._unkept = OrderedDict[str, list[Photo]]()
 
     @override
     async def add(self, post: Post) -> None:
@@ -65,12 +71,20 @@ class DbPosts(PostStore):
                 raise LookupError(f"no Business to store post {post.id} for")
             slides = await self._slides(db, business.id, post)
         # The rows go last, so a stored Post always has its images.
-        await self._upload(post, slides)
-        async with self._sessions() as db:
-            db.add(_row(post, business.id))
-            await db.flush()
-            db.add_all(slides)
-            await db.commit()
+        uploaded = await self._upload(post, slides)
+        try:
+            async with self._sessions() as db:
+                db.add(_row(post, business.id))
+                await db.flush()
+                db.add_all(slides)
+                await db.commit()
+        except Exception:
+            await self._remove(uploaded)
+            raise
+        if post.source_photos and not _asset_ids(post.source_photos):
+            self._unkept[post.id] = post.source_photos
+            if len(self._unkept) > MAX_UNKEPT:
+                self._unkept.popitem(last=False)
 
     @override
     async def all(self, sender: str) -> list[Post]:
@@ -133,6 +147,15 @@ class DbPosts(PostStore):
     async def deliver(
         self, sender: str, post_id: str, replaces: str | None, retirable: frozenset[PostStatus]
     ) -> bool:
+        values: dict[str, object] = {
+            # Photos that arrived while it was being sent are older than what the Owner saw
+            "status": "pending_approval",
+            "created_at": func.now(),
+            "updated_at": func.now(),
+        }
+        if kept := _asset_ids(self._unkept.get(post_id, [])):
+            values["candidate_asset_ids"] = kept
+            del self._unkept[post_id]
         async with self._sessions() as db:
             delivered = await db.scalar(
                 update(PostRow)
@@ -141,8 +164,7 @@ class DbPosts(PostStore):
                     PostRow.business_id == _business_id(sender),
                     PostRow.status == "generating",
                 )
-                # Photos that arrived while it was being sent are older than what the Owner saw
-                .values(status="pending_approval", created_at=func.now(), updated_at=func.now())
+                .values(values)
                 .returning(PostRow.id)
                 .execution_options(synchronize_session=False)
             )
@@ -168,6 +190,7 @@ class DbPosts(PostStore):
 
     @override
     async def drop(self, sender: str, post_id: str) -> None:
+        self._unkept.pop(post_id, None)
         if (key := _uuid(post_id)) is not None:
             await self._drop(PostRow.id == key, PostRow.business_id == _business_id(sender))
 
@@ -184,12 +207,14 @@ class DbPosts(PostStore):
                 )
                 .order_by(PostSlideRow.idx)
             )
-        return list(await asyncio.gather(*(self._download(RENDERS_BUCKET, p) for p in paths)))
+        return list(await asyncio.gather(*(self._render(path) for path in paths)))
 
     @override
     async def photos(self, post: Post) -> list[Photo]:
         if post.video is not None:
             return await self._videos.photos(post)
+        if post.id in self._unkept:
+            return self._unkept[post.id]
         async with self._sessions() as db:
             row = await db.scalar(
                 select(PostRow).where(
@@ -207,9 +232,17 @@ class DbPosts(PostStore):
             assets = {asset.id: asset for asset in found}
             names = await library_photo_ids(db, row.business_id)
         ordered = [assets[asset_id] for asset_id in row.candidate_asset_ids if asset_id in assets]
-        data = await asyncio.gather(
-            *(self._download(ASSETS_BUCKET, llm_copy_path(a.business_id, a.id)) for a in ordered)
+        found_data = await asyncio.gather(
+            *(
+                self._storage.download(ASSETS_BUCKET, llm_copy_path(asset.business_id, asset.id))
+                for asset in ordered
+            )
         )
+        data = [photo for photo in found_data if photo is not None]
+        if len(data) < len(row.candidate_asset_ids):
+            # The upload sweep deletes the files of an archived photo. All or none, as in `add`.
+            logger.info("post %s: a source photo is gone, none is used", post.id)
+            return []
         return [
             Photo(
                 names[asset.id],
@@ -326,9 +359,10 @@ class DbPosts(PostStore):
                 slide.scene_path = f"{_prefix(business_id, key)}s{slide.idx}-scene.jpg"
         return slides
 
-    async def _upload(self, post: Post, slides: list[PostSlideRow]) -> None:
+    async def _upload(self, post: Post, slides: list[PostSlideRow]) -> list[str]:
+        """The paths it wrote: none for a Post that shares another's images."""
         if post.images_from is not None:
-            return
+            return []
         files: list[tuple[str, bytes]] = []
         for slide, image in zip(slides, post.images, strict=True):
             if image.data is None:
@@ -342,10 +376,12 @@ class DbPosts(PostStore):
             *(self._storage.upload(RENDERS_BUCKET, path, data, JPEG) for path, data in files),
             return_exceptions=True,
         )
+        paths = [path for path, _ in files]
         failures = [result for result in results if isinstance(result, BaseException)]
         if failures:
-            await self._remove([path for path, _ in files])
+            await self._remove(paths)
             raise failures[0]
+        return paths
 
     async def _load(
         self,
@@ -404,15 +440,17 @@ class DbPosts(PostStore):
         return dropped
 
     async def _remove(self, paths: list[str]) -> None:
+        if not paths:
+            return
         try:
             await self._storage.remove(RENDERS_BUCKET, paths)
         except StorageError:
             logger.warning("%d images were left in storage", len(paths), exc_info=True)
 
-    async def _download(self, bucket: str, path: str) -> bytes:
-        data = await self._storage.download(bucket, path)
+    async def _render(self, path: str) -> bytes:
+        data = await self._storage.download(RENDERS_BUCKET, path)
         if data is None:
-            raise StorageError(f"{bucket}/{path} is missing from storage")
+            raise StorageError(f"{RENDERS_BUCKET}/{path} is missing from storage")
         return data
 
 
@@ -436,12 +474,13 @@ def _prefix(business_id: uuid.UUID, post_id: uuid.UUID) -> str:
     return f"{business_id}/{post_id}-r0-"
 
 
+def _asset_ids(photos: list[Photo]) -> list[uuid.UUID]:
+    """All or none: a revision from only some of them would silently leave products out."""
+    kept = [photo.asset_id for photo in photos if photo.asset_id is not None]
+    return kept if len(kept) == len(photos) else []
+
+
 def _row(post: Post, business_id: uuid.UUID) -> PostRow:
-    asset_ids = [photo.asset_id for photo in post.source_photos if photo.asset_id is not None]
-    if len(asset_ids) < len(post.source_photos):
-        # All or none: a revision from only some of them would silently show other products.
-        logger.warning("post %s: a source photo is not a Brand asset, none is kept", post.id)
-        asset_ids = []
     return PostRow(
         id=uuid.UUID(post.id),
         business_id=business_id,
@@ -453,7 +492,7 @@ def _row(post: Post, business_id: uuid.UUID) -> PostRow:
         style=post.style,
         slide_count=post.slide_count,
         with_logo=post.with_logo,
-        candidate_asset_ids=asset_ids,
+        candidate_asset_ids=_asset_ids(post.source_photos),
         image_brief=_image_brief(post),
         created_at=post.created_at,
     )

@@ -9,7 +9,6 @@ from datetime import date, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 
 from app.agents.schemas import BrandBrain
 from app.background import BackgroundWork
@@ -21,6 +20,7 @@ from app.conversation.events import Event, Notify, PostFailed, PostFailure, Post
 from app.conversation.outbound import WHATSAPP_CAPTION_MAX
 from app.conversation.photos import InMemoryPhotos, Photo, local_now
 from app.copy import messages_es
+from app.db.session import DB_ERRORS
 from app.imagegen.base import ImageGenError, ImageGenPort
 from app.knowledge.base import BusinessKnowledge, CatalogItem, Knowledge
 from app.llm.client import LLMError
@@ -362,7 +362,7 @@ class PostMaker:
         try:
             await self._posts.drop(sender, post_id)
             return bool(replaces) and await self._posts.cancel_revision(sender, replaces)
-        except SQLAlchemyError:
+        except DB_ERRORS:
             logger.warning("undoing post %s failed", post_id, exc_info=True)
             return False
 

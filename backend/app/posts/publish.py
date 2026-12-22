@@ -4,7 +4,6 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 
 from app.background import BackgroundWork
 from app.channels.base import ChannelPort
@@ -18,6 +17,7 @@ from app.conversation.events import (
     PublishPending,
     PublishUnconfirmed,
 )
+from app.db.session import DB_ERRORS
 from app.media.public import PublicImages, PublicVideos
 from app.publishing.base import (
     PublisherError,
@@ -158,7 +158,7 @@ class PostPublisher:
         await self._finish(post, result, channel, notify)
         try:
             pending = await self._posts.awaiting_outcome(post)
-        except SQLAlchemyError:
+        except DB_ERRORS:
             logger.exception("post %s: can't tell if it needs a follow-up", post.id)
             return
         if pending:
@@ -319,7 +319,7 @@ class PostPublisher:
         post stays busy: `DbPosts.recover` makes it `publish_pending`, never publishable again."""
         try:
             await change
-        except SQLAlchemyError:
+        except DB_ERRORS:
             logger.exception("the outcome of post %s was not stored", post.id)
 
 

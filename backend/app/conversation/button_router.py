@@ -10,11 +10,11 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.channels.base import ChannelPort
 from app.channels.inbound import mask
+from app.db.session import DB_ERRORS
 from app.jobs.queue import retry_failed
 from app.posts.lifecycle import PostLifecycle
 from app.posts.maker import PostMaker
@@ -88,7 +88,7 @@ class ButtonRouter:
         else:
             try:
                 event = await handler(sender, entity, channel, notify)
-            except (SQLAlchemyError, StorageError):
+            except (*DB_ERRORS, StorageError):
                 # Like the chat's own database calls: answer rather than drop the tap.
                 logger.warning("button %s failed for %s", button_id, mask(sender), exc_info=True)
                 event = ActionFailed()

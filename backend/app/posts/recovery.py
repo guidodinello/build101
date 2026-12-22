@@ -4,10 +4,8 @@ import asyncio
 import logging
 from contextlib import suppress
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from app.config import Settings
-from app.db.session import get_sessionmaker
+from app.db.session import DB_ERRORS, get_sessionmaker
 from app.storage import get_storage
 
 from .db_store import DbPosts
@@ -40,7 +38,7 @@ class PostRecovery:
     async def _check(self, *, at_boot: bool) -> None:
         try:
             await self._posts.recover(at_boot=at_boot)
-        except (SQLAlchemyError, OSError):
+        except DB_ERRORS:
             # The next check tries again; the app must start without the database too.
             logger.warning("recovering interrupted posts failed", exc_info=True)
 

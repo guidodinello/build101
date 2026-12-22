@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.background import BackgroundWork
+from app.channels.base import Button
 from app.channels.router import get_inbound_handler
 from app.conversation.approval import Approval
 from app.conversation.events import Event, PostFailed, PostSent
@@ -28,7 +29,15 @@ from app.posts.recovery import PostRecovery
 from app.posts.store import InMemoryPosts, Post, PostImage, PostStatus, PostVideo
 from app.storage import RENDERS_BUCKET, StorageError
 from tests.conftest import make_image, requires_db
-from tests.fakes import CountingImageGen, FakeChannel, FakeStorage, ScriptedModel
+from tests.fakes import (
+    CountingImageGen,
+    FakeChannel,
+    FakePublisher,
+    FakeStorage,
+    ScriptedModel,
+    text_reply,
+)
+from tests.test_chat_handler import build, message
 from tests.test_post_maker import carousel_draft, maker, recorder
 
 pytestmark = requires_db
@@ -301,6 +310,96 @@ async def test_a_new_caption_after_a_restart_keeps_the_same_stored_images(
     assert await lifecycle.images(new) == [b"0"]
 
 
+async def test_a_post_from_a_photo_not_yet_a_brand_asset_can_still_be_changed(
+    sessions: Sessions,
+) -> None:
+    business_id = await add_business(sessions)
+    storage = FakeStorage()
+    [photo] = (await add_photos(sessions, storage, business_id, 1)).recent(SENDER)
+    asset_id, photo.asset_id = photo.asset_id, None  # the Asset Analyst is still reading it
+    lifecycle = boot(sessions, storage)
+    early, late = [new_post(status="generating", source_photos=[photo]) for _ in range(2)]
+    await lifecycle.add(early)
+    await lifecycle.add(late)
+
+    await lifecycle.deliver(SENDER, early.id)
+    assert await lifecycle.photos(early) == [photo]
+    photo.asset_id = asset_id
+    await lifecycle.deliver(SENDER, late.id)
+
+    after = boot(sessions, storage)
+    assert [kept.asset_id for kept in await after.photos(late)] == [asset_id]
+    assert await after.photos(early) == []
+
+
+async def test_a_deleted_source_photo_still_allows_a_new_caption(sessions: Sessions) -> None:
+    business_id = await add_business(sessions)
+    storage = FakeStorage()
+    [photo] = (await add_photos(sessions, storage, business_id, 1)).recent(SENDER)
+    lifecycle = boot(sessions, storage)
+    post = new_post(source_photos=[photo], brief="mesa", style="design")
+    await lifecycle.add(post)
+    await storage.remove("assets", [llm_copy_path(business_id, photo.asset_id)])
+    model = ScriptedModel(drafts={PostCopy: PostCopy(caption="Otro texto", hashtags=[])})
+    posts, background = maker(model, CountingImageGen(), InMemoryPhotos(), store=lifecycle)
+
+    images = {"post_id": post.id, "change": "más claro", "part": "images"}
+    refused = await posts.revise_post(SENDER, images, FakeChannel(), recorder([]))
+    revised = await posts.revise_post(
+        SENDER, images | {"part": "caption"}, FakeChannel(), recorder([])
+    )
+    await background.join()
+
+    assert refused == {"error": "no_photos"}
+    assert await status_of(sessions, revised["post_id"]) == "pending_approval"
+
+
+async def test_images_whose_rows_cannot_be_written_are_removed(sessions: Sessions) -> None:
+    await add_business(sessions)
+    storage = FakeStorage()
+
+    with pytest.raises(IntegrityError):
+        await boot(sessions, storage).add(new_post(status="published"))
+
+    assert storage.objects == {}
+
+
+async def test_an_owner_approves_and_publishes_from_the_chat_after_a_deploy(
+    sessions: Sessions,
+) -> None:
+    """The whole of #181, through the chat's own wiring: buttons, publisher and image links."""
+    await add_business(sessions)
+    storage = FakeStorage()
+    before, _ = build(ScriptedModel(replies=[]), sessions=sessions, storage=storage)
+    post = new_post(images=2)
+    await before.lifecycle.add(post)
+
+    publisher, images = FakePublisher(), PublicImages()
+    after, background = build(
+        ScriptedModel(replies=[text_reply("Dale")] * 4),
+        sessions=sessions,
+        storage=storage,
+        publisher=publisher,
+        images=images,
+    )
+    channel = FakeChannel()
+    for button in ("post_approve", "post_publish"):
+        await after.handler.handle(
+            message(
+                "interactive", button=Button(id=f"{button}:{post.id}", title="x"), sender=SENDER
+            ),
+            channel,
+        )
+    await background.join()
+
+    assert await status_of(sessions, post.id) == "published"
+    [call] = publisher.calls
+    paths = [image.path for image in post.images]
+    assert call["media"].urls == [f"https://backend.test{path}" for path in paths]
+    served = [await images.find(path.split("/")[-1].removesuffix(".jpg")) for path in paths]
+    assert served == [b"0", b"1"]
+
+
 async def test_a_post_that_cannot_be_stored_is_never_sent(sessions: Sessions) -> None:
     business_id = await add_business(sessions)
     storage = FailingUploads()
@@ -451,11 +550,19 @@ async def test_the_new_columns_are_closed_with_their_tables(sessions: Sessions) 
         assert secured.all() == [True, True]
 
 
-async def broken(token: str) -> bytes | None:
-    raise OperationalError("select", {}, Exception("connection refused"))
+@pytest.mark.parametrize(
+    "error",
+    [
+        OperationalError("select", {}, Exception("server closed the connection")),
+        ConnectionRefusedError(),  # how asyncpg reports a database that is down
+    ],
+)
+def test_an_image_that_cannot_be_read_now_answers_503_and_a_bad_token_404(
+    error: Exception,
+) -> None:
+    async def broken(token: str) -> bytes | None:
+        raise error
 
-
-def test_an_image_that_cannot_be_read_now_answers_503_and_a_bad_token_404() -> None:
     images = PublicImages()
     images.serve_from(broken)
     app.dependency_overrides[get_public_images] = lambda: images
