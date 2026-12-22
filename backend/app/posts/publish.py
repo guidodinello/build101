@@ -84,7 +84,7 @@ class PostPublisher:
         self._shared_account = shared_account
         self._following: set[tuple[str, str]] = set()  # (sender, post id) being followed up
 
-    def approve(
+    async def approve(
         self,
         sender: str,
         arguments: dict[str, Any],
@@ -97,32 +97,32 @@ class PostPublisher:
             args = ApprovePostArgs.model_validate(arguments)
         except ValidationError as exc:
             return {"error": "invalid_arguments", "detail": str(exc)}
-        approved = self._posts.authorize_text(sender, args.post_id, approval)
+        approved = await self._posts.authorize_text(sender, args.post_id, approval)
         if isinstance(approved, dict):
             return approved
-        return self._start(approved, channel, notify)
+        return await self._start(approved, channel, notify)
 
-    def publish_approved(
+    async def publish_approved(
         self, sender: str, post_id: str, channel: ChannelPort, notify: Notify
     ) -> dict[str, Any]:
         """[Publicar ahora]: the tap is the Owner's explicit approval (ADR 0007)."""
-        approved = self._posts.authorize_tap(sender, post_id)
-        if approved is None and self._posts.revising(sender, post_id):
+        approved = await self._posts.authorize_tap(sender, post_id)
+        if approved is None and await self._posts.revising(sender, post_id):
             return {"error": "revision_in_progress"}
         if approved is None:
             return {"error": "post_not_approved"}
-        return self._start(approved, channel, notify)
+        return await self._start(approved, channel, notify)
 
-    def retry(
+    async def retry(
         self, sender: str, post_id: str, channel: ChannelPort, notify: Notify
     ) -> dict[str, Any]:
         """[Reintentar] after a definite failure, under a new idempotency key."""
-        approved = self._posts.authorize_retry(sender, post_id)
+        approved = await self._posts.authorize_retry(sender, post_id)
         if approved is None:
             return {"error": "post_not_failed"}
-        return self._start(approved, channel, notify)
+        return await self._start(approved, channel, notify)
 
-    def _start(
+    async def _start(
         self, approved: ApprovedPost, channel: ChannelPort, notify: Notify
     ) -> dict[str, Any]:
         account_id = self._account_id
@@ -136,7 +136,9 @@ class PostPublisher:
                 mask(approved.post.sender),
             )
             return {"error": "need_ig"}
-        post = self._posts.begin_publish(approved)
+        post = await self._posts.begin_publish(approved)
+        if post is None:  # another approval of it got there first
+            return {"error": "post_not_pending"}
         self._background.start(
             self._publish(post, account_id, channel, notify),
             f"publish {post.id} for {mask(post.sender)}",
@@ -153,8 +155,8 @@ class PostPublisher:
             logger.exception("publishing post %s failed for %s", post.id, mask(post.sender))
             result = PublishResult(status="failed", error="unexpected error")
         await self._finish(post, result, channel, notify)
-        if self._posts.awaiting_outcome(post):
-            self._start_follow_up(post, account_id, channel, notify)
+        if pending := await self._posts.awaiting_outcome(post):
+            self._start_follow_up(pending, account_id, channel, notify)
 
     def _start_follow_up(
         self, post: Post, account_id: str, channel: ChannelPort, notify: Notify
@@ -183,8 +185,10 @@ class PostPublisher:
         try:
             for check, wait_s in enumerate(FOLLOW_UP_WAITS_S, start=1):
                 await self._sleep(wait_s)
-                if not self._posts.awaiting_outcome(post):
+                current = await self._posts.awaiting_outcome(post)
+                if current is None:
                     return
+                post = current
                 try:
                     result = await self._check(post, account_id)
                 except Exception as exc:
@@ -197,7 +201,7 @@ class PostPublisher:
                 if result.live:
                     live = result
                 if result.external_post_id:
-                    self._posts.publish_pending(post, result.external_post_id)
+                    await self._posts.publish_pending(post, result.external_post_id)
             if live is not None:
                 logger.info("post %s live, but no permalink after the last follow-up", post.id)
                 published = PublishResult(
@@ -206,7 +210,7 @@ class PostPublisher:
                 await self._finish(post, published, channel, notify)
                 return
             logger.warning("post %s still unconfirmed after the last follow-up", post.id)
-            self._posts.unconfirmed(post)
+            await self._posts.unconfirmed(post)
             await notify(post.sender, PublishUnconfirmed(post.id), channel)
         finally:
             self._following.discard((post.sender, post.id))
@@ -285,15 +289,15 @@ class PostPublisher:
         event: Event
         match result.status:
             case "published":
-                self._posts.published(post, result.permalink, result.external_post_id)
+                await self._posts.published(post, result.permalink, result.external_post_id)
                 event = Published(post.id, result.permalink)
             case "failed":
-                self._posts.failed(post)
+                await self._posts.failed(post)
                 event = PublishFailed(post.id)
             case _:  # pending (or scheduled): it may be live, so no failure and no re-publish
-                self._posts.publish_pending(post, result.external_post_id)
+                await self._posts.publish_pending(post, result.external_post_id)
                 event = PublishPending(post.id)
-        logger.info("post %s: %s (%s)", post.id, post.status, result.error or "ok")
+        logger.info("post %s: %s (%s)", post.id, result.status, result.error or "ok")
         # The chat handler takes the sender's lock, so the Owner reads "lo subo" first and the
         # note lands after the turn that started this publish.
         await notify(post.sender, event, channel)

@@ -128,7 +128,7 @@ class PostMaker:
         self._background = background
         self._deadline_s = deadline_s
 
-    def create_post(
+    async def create_post(
         self, sender: str, arguments: dict[str, Any], channel: ChannelPort, notify: Notify
     ) -> dict[str, Any]:
         """Check the guards and start the generation; the result goes back to the model."""
@@ -141,11 +141,11 @@ class PostMaker:
             return {"error": "unknown_asset", "asset_ids": unknown}
         if not photos:
             return {"error": "no_photos"}
-        old = self._posts.get(sender, args.replaces) if args.replaces else None
+        old = await self._posts.get(sender, args.replaces) if args.replaces else None
         remake = Remake(previous_post(old, change=None)) if old else None
-        return self._start(sender, args, photos, channel, notify, remake)
+        return await self._start(sender, args, photos, channel, notify, remake)
 
-    def revise_post(
+    async def revise_post(
         self, sender: str, arguments: dict[str, Any], channel: ChannelPort, notify: Notify
     ) -> dict[str, Any]:
         """Remake a sent post with one change, keeping the rest; a caption change keeps the
@@ -154,7 +154,7 @@ class PostMaker:
             args = RevisePostArgs.model_validate(arguments)
         except ValidationError as exc:
             return {"error": "invalid_arguments", "detail": str(exc)}
-        old = self._posts.approvable_post(sender, args.post_id)
+        old = await self._posts.approvable_post(sender, args.post_id)
         if isinstance(old, dict):
             return old
         if old.video is not None:
@@ -172,9 +172,11 @@ class PostMaker:
         )
         kept = [image.data for image in old.images] if args.part == "caption" else None
         remake = Remake(previous_post(old, change=args.change), kept)
-        return self._start(sender, create, old.source_photos, channel, notify, remake)
+        return await self._start(
+            sender, create, old.source_photos, channel, notify, remake, needs_lock=True
+        )
 
-    def remake(self, post: Post, channel: ChannelPort, notify: Notify) -> dict[str, Any]:
+    async def remake(self, post: Post, channel: ChannelPort, notify: Notify) -> dict[str, Any]:
         """Another post from the same request as `post` ([Sí, otro] after [Descartar])."""
         args = CreatePostArgs(
             brief=post.brief,
@@ -183,9 +185,9 @@ class PostMaker:
             slide_count=post.slide_count,
             with_logo=post.with_logo,
         )
-        return self._start(post.sender, args, post.source_photos, channel, notify)
+        return await self._start(post.sender, args, post.source_photos, channel, notify)
 
-    def _start(
+    async def _start(
         self,
         sender: str,
         args: CreatePostArgs,
@@ -193,7 +195,10 @@ class PostMaker:
         channel: ChannelPort,
         notify: Notify,
         remake: Remake | None = None,
+        *,
+        needs_lock: bool = False,
     ) -> dict[str, Any]:
+        """`needs_lock`: start only if the post it replaces is still pending (a revision)."""
         if sender in self._generating:
             return {"error": "generation_in_progress"}
         keeps_images = remake is not None and remake.images is not None
@@ -209,9 +214,17 @@ class PostMaker:
         if generates and designs_today >= self._max_posts_per_day:
             return {"error": "daily_limit"}
 
+        # Taken before the first await, so a second request can't pass the check above meanwhile.
         self._generating.add(sender)
         if args.replaces:
-            self._posts.begin_revision(sender, args.replaces)
+            try:
+                locked = await self._posts.begin_revision(sender, args.replaces)
+            except BaseException:
+                self._generating.discard(sender)
+                raise
+            if needs_lock and not locked:
+                self._generating.discard(sender)
+                return {"error": "post_not_pending"}
         if generates:
             self._designs_today[sender] = (today, designs_today + 1)
         for photo in photos:
@@ -251,7 +264,7 @@ class PostMaker:
                     with timed(steps, "knowledge"):
                         known = await self._known(sender)
                         products = await self._products(sender, photos)
-                        recent = self._recent_captions(sender, post_id, remake)
+                        recent = await self._recent_captions(sender, post_id, remake)
                     post = await self._render(
                         args,
                         photos,
@@ -272,7 +285,7 @@ class PostMaker:
             # Sending is never cut off halfway: once the images are ready, they all go out.
             with timed(steps, "send"):
                 await self._send(sender, post.images, post.text, channel, delivered)
-            self._keep(sender, post_id, args, photos, delivered, post)
+            await self._keep(sender, post_id, args, photos, delivered, post)
             event = PostSent(
                 post_id,
                 len(post.images),
@@ -304,7 +317,9 @@ class PostMaker:
             )
             if counted_on is not None and not delivered:
                 self._give_back_design(sender, counted_on)
-            restored = bool(args.replaces) and self._posts.cancel_revision(sender, args.replaces)
+            restored = bool(args.replaces) and await self._posts.cancel_revision(
+                sender, args.replaces
+            )
             event = PostFailed(
                 post_id,
                 args.style,
@@ -332,12 +347,14 @@ class PostMaker:
         if counted_day == day and count > 0:
             self._designs_today[sender] = (day, count - 1)
 
-    def _recent_captions(self, sender: str, current_id: str, remake: Remake | None) -> list[str]:
+    async def _recent_captions(
+        self, sender: str, current_id: str, remake: Remake | None
+    ) -> list[str]:
         """The texts of the sender's latest Posts that were kept or may still be approved."""
         remade = remake.previous.text if remake else None
         kept = [
             post.caption
-            for post in self._posts.all(sender)
+            for post in await self._posts.all(sender)
             if post.id != current_id
             and post.caption != remade
             and post.status not in SKIPPED_FOR_VARIETY
@@ -461,7 +478,7 @@ class PostMaker:
             style_prompt=style_prompt,
         )
 
-    def _keep(
+    async def _keep(
         self,
         sender: str,
         post_id: str,
@@ -472,7 +489,7 @@ class PostMaker:
     ) -> None:
         """Store the sent post for approval, and retire the one it remakes."""
         images = [PostImage(path, data) for path, data in zip(paths, post.images, strict=True)]
-        self._posts.add(
+        await self._posts.add(
             Post(
                 post_id,
                 sender,
@@ -489,7 +506,7 @@ class PostMaker:
         )
         if args.replaces is None:
             return
-        if not self._posts.retire(sender, args.replaces):
+        if not await self._posts.retire(sender, args.replaces):
             logger.info(
                 "post %s replaces %s, which is not pending: ignored", post_id, args.replaces
             )

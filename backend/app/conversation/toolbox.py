@@ -84,11 +84,11 @@ class Toolbox:
         logger.debug("tool %s result: %s", call.name, result)
         return result
 
-    def approve_reaction(
+    async def approve_reaction(
         self, sender: str, post_id: str, approval: Approval, channel: ChannelPort, notify: Notify
     ) -> dict[str, Any]:
         """Use the same code-enforced publish guard for a qualifying WhatsApp reaction."""
-        return self._publisher.approve(
+        return await self._publisher.approve(
             sender,
             {"post_id": post_id, "next": "publish_now"},
             approval,
@@ -111,15 +111,17 @@ class Toolbox:
             return {"error": "not_owner_request"}
         match call.name:
             case "create_post":
-                return self._posts.create_post(sender, arguments, channel, notify)
+                return await self._posts.create_post(sender, arguments, channel, notify)
             case "create_video" if self._videos is not None:
-                return self._videos.create_video(sender, arguments, channel, notify)
+                return await self._videos.create_video(sender, arguments, channel, notify)
             case "revise_post":
-                return self._posts.revise_post(sender, arguments, channel, notify)
+                return await self._posts.revise_post(sender, arguments, channel, notify)
             case "approve_post":
-                return self._publisher.approve(sender, arguments, approval, channel, notify)
+                return await self._publisher.approve(sender, arguments, approval, channel, notify)
             case "list_posts":
-                return {"posts": [describe_post(post) for post in self._lifecycle.all(sender)]}
+                return {
+                    "posts": [describe_post(post) for post in await self._lifecycle.all(sender)]
+                }
             case "remember":
                 text = str(arguments.get("note", "")).strip()
                 if not text:

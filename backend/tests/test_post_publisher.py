@@ -94,10 +94,10 @@ class Rig:
         self.photos, self.store = self.chat.photos, self.chat.lifecycle
         self.publishing = self.chat.publishing
 
-    def add_post(self, post_id: str, slides: int = 1) -> Post:
+    async def add_post(self, post_id: str, slides: int = 1) -> Post:
         images = [PostImage(self.images.add(make_image((80, 100))), b"jpeg") for _ in range(slides)]
         post = Post(post_id, SENDER, images, f"Caption {post_id} #muebles")
-        self.store.add(post)
+        await self.store.add(post)
         return post
 
     async def say(self, text: str) -> None:
@@ -111,15 +111,15 @@ class Rig:
         return [text for _, text in self.channel.sent]
 
 
-def status(rig: Rig, post_id: str) -> str:
-    post = rig.store.get(SENDER, post_id)
+async def status(rig: Rig, post_id: str) -> str:
+    post = await rig.store.get(SENDER, post_id)
     assert post is not None
     return post.status
 
 
 async def test_subilo_publishes_the_one_pending_post_once_and_sends_the_link() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED, LIVE]))
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
@@ -138,7 +138,7 @@ async def test_subilo_publishes_the_one_pending_post_once_and_sends_the_link() -
 
 async def test_a_carousel_goes_out_with_its_slides_in_order() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]))
-    post = rig.add_post("p1", slides=3)
+    post = await rig.add_post("p1", slides=3)
 
     await rig.say("publicalo")
     await rig.finish()
@@ -150,7 +150,7 @@ async def test_a_carousel_goes_out_with_its_slides_in_order() -> None:
 
 async def test_a_designed_carousel_sends_each_headline_as_alt_text() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]))
-    post = rig.add_post("p1", slides=2)
+    post = await rig.add_post("p1", slides=2)
     post.headlines = ["Roble macizo", "Hecha a mano"]
 
     await rig.say("publicalo")
@@ -166,7 +166,7 @@ async def test_only_a_designed_post_carries_the_ai_label(
     slides: int, style: Literal["photos", "design"], labeled: bool
 ) -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]))
-    rig.add_post("p1", slides=slides).style = style
+    (await rig.add_post("p1", slides=slides)).style = style
 
     await rig.say("publicalo")
     await rig.finish()
@@ -177,7 +177,7 @@ async def test_only_a_designed_post_carries_the_ai_label(
 
 async def test_photos_as_they_are_send_no_alt_text() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]))
-    rig.add_post("p1", slides=2)
+    await rig.add_post("p1", slides=2)
 
     await rig.say("publicalo")
     await rig.finish()
@@ -188,7 +188,7 @@ async def test_photos_as_they_are_send_no_alt_text() -> None:
 
 async def test_a_post_with_a_video_goes_out_as_a_reel() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]))
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
     post.video = PostVideo("/media/v1.mp4", b"mp4")
     post.video_cover_offset_ms = 2500
 
@@ -203,20 +203,20 @@ async def test_a_post_with_a_video_goes_out_as_a_reel() -> None:
 
 async def test_a_video_post_is_not_published_without_an_explicit_approval() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), ASK]))
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
     post.video = PostVideo("/media/v1.mp4", b"mp4")
 
     await rig.say("me encanta")
     await rig.finish()
 
     assert rig.publisher.calls == []
-    assert status(rig, "p1") == "pending_approval"
+    assert await status(rig, "p1") == "pending_approval"
 
 
 async def test_the_outcome_message_waits_for_the_turn_that_started_the_publish() -> None:
     # The publisher answers at once; the model's second call is slow.
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED, LIVE], delay_s=0.1))
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
@@ -233,47 +233,47 @@ async def test_the_outcome_message_waits_for_the_turn_that_started_the_publish()
 
 async def test_praise_does_not_publish_even_if_the_model_calls_the_tool() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), ASK]))
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("me encanta")
     await rig.finish()
 
     assert rig.publisher.calls == []
-    assert status(rig, "p1") == "pending_approval"
+    assert await status(rig, "p1") == "pending_approval"
     assert rig.said == [ASK.text]
 
 
 async def test_subilo_with_two_pending_posts_asks_which_and_does_not_publish() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), text_reply("¿Cuál subo? 1) … 2) …")]))
-    rig.add_post("p1")
-    rig.add_post("p2")
+    await rig.add_post("p1")
+    await rig.add_post("p2")
 
     await rig.say("subilo")
     await rig.finish()
 
     assert rig.publisher.calls == []
-    assert [status(rig, "p1"), status(rig, "p2")] == ["pending_approval"] * 2
+    assert [await status(rig, "p1"), await status(rig, "p2")] == ["pending_approval"] * 2
 
 
 async def test_a_number_after_the_question_publishes_that_post() -> None:
     which = text_reply("¿Cuál subo? 1) … 2) …")
     rig = Rig(ScriptedModel(replies=[approve("p1"), which, approve("p2"), STARTED]))
-    rig.add_post("p1")
-    rig.add_post("p2")
+    await rig.add_post("p1")
+    await rig.add_post("p2")
 
     await rig.say("subilo")
     await rig.say("la segunda")
     await rig.finish()
 
     assert [call["key"] for call in rig.publisher.calls] == ["p2"]
-    assert [status(rig, "p1"), status(rig, "p2")] == ["pending_approval", "published"]
+    assert [await status(rig, "p1"), await status(rig, "p2")] == ["pending_approval", "published"]
 
 
 async def test_the_model_cannot_pick_a_post_the_owner_did_not_choose() -> None:
     which = text_reply("¿Cuál subo?")
     rig = Rig(ScriptedModel(replies=[approve("p1"), which, approve("p1"), ASK]))
-    rig.add_post("p1")
-    rig.add_post("p2")
+    await rig.add_post("p1")
+    await rig.add_post("p2")
 
     await rig.say("subilo")
     await rig.say("la segunda")  # names p2, but the model calls the tool for p1
@@ -288,8 +288,8 @@ async def test_a_number_after_another_turn_does_not_publish() -> None:
             replies=[approve("p1"), text_reply("¿Cuál?"), text_reply("Hola"), approve("p2"), ASK]
         )
     )
-    rig.add_post("p1")
-    rig.add_post("p2")
+    await rig.add_post("p1")
+    await rig.add_post("p2")
 
     await rig.say("subilo")
     await rig.say("hola")
@@ -316,7 +316,7 @@ async def test_a_second_subilo_while_publishing_does_not_publish_again() -> None
         ),
         FakePublisher(gate=gate),
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.say("subilo")
@@ -324,12 +324,12 @@ async def test_a_second_subilo_while_publishing_does_not_publish_again() -> None
     await rig.finish()
 
     assert len(rig.publisher.calls) == 1
-    assert status(rig, "p1") == "published"
+    assert await status(rig, "p1") == "published"
 
 
 async def test_a_scheduled_approval_publishes_nothing() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), text_reply("Programar no puedo todavía")]))
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo mañana a la tarde")
     await rig.finish()
@@ -339,7 +339,7 @@ async def test_a_scheduled_approval_publishes_nothing() -> None:
 
 async def test_photos_in_the_turn_make_it_a_post_request_not_an_approval() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), ASK]))
-    rig.add_post("p1")
+    await rig.add_post("p1")
     rig.photos.add(SENDER, make_image((80, 100)), None)  # sent earlier, not used by a post yet
 
     await rig.say("subilas así")
@@ -350,7 +350,7 @@ async def test_photos_in_the_turn_make_it_a_post_request_not_an_approval() -> No
 
 async def test_a_voice_note_transcript_counts_as_the_owners_words() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]))
-    rig.add_post("p1")
+    await rig.add_post("p1")
     audio = message("audio")
     assert audio.audio
     audio.audio.transcript = "subilo"
@@ -366,13 +366,13 @@ async def test_without_an_instagram_account_nothing_is_published() -> None:
         ScriptedModel(replies=[approve("p1"), text_reply("Falta conectar Instagram")]),
         account_id=None,
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
     assert rig.publisher.calls == []
-    assert status(rig, "p1") == "pending_approval"
+    assert await status(rig, "p1") == "pending_approval"
 
 
 async def test_pending_is_not_reported_as_a_failure_and_is_not_published_again() -> None:
@@ -380,13 +380,13 @@ async def test_pending_is_not_reported_as_a_failure_and_is_not_published_again()
         ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, UNCONFIRMED]),
         FakePublisher(results=[STILL_PENDING], statuses=[STILL_PENDING]),
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
     assert rig.said == [STARTED.text, PROCESSING.text, UNCONFIRMED.text]
-    assert status(rig, "p1") == "publish_unconfirmed"
+    assert await status(rig, "p1") == "publish_unconfirmed"
     assert len(rig.publisher.calls) == 1
     assert rig.publisher.checked == ["ext-1"] * len(FOLLOW_UP_WAITS_S)
 
@@ -402,20 +402,20 @@ async def test_a_definite_failure_tells_the_owner_and_is_terminal(
         ScriptedModel(replies=[approve("p1"), STARTED, REJECTED]),
         FakePublisher(results=[outcome]),
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
     assert rig.said == [STARTED.text, REJECTED.text]
-    assert status(rig, "p1") == "failed"
+    assert await status(rig, "p1") == "failed"
     assert len(rig.publisher.calls) == 1
 
 
 async def test_a_timeout_is_retried_once_with_the_same_key() -> None:
     results = [PublishRetryable("timeout"), PublishResult(status="published", permalink=PERMALINK)]
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED, LIVE]), FakePublisher(results=results))
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
@@ -429,7 +429,7 @@ async def test_a_timeout_that_repeats_is_unknown_not_failed() -> None:
         ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, UNCONFIRMED]),
         FakePublisher(results=[PublishRetryable("timeout")]),
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
@@ -437,7 +437,7 @@ async def test_a_timeout_that_repeats_is_unknown_not_failed() -> None:
     assert rig.said == [STARTED.text, PROCESSING.text, UNCONFIRMED.text]
     # The publish tried twice, then each follow-up asked again with the same key: never twice.
     assert [call["key"] for call in rig.publisher.calls] == ["p1"] * (2 + len(FOLLOW_UP_WAITS_S))
-    assert status(rig, "p1") == "publish_unconfirmed"
+    assert await status(rig, "p1") == "publish_unconfirmed"
 
 
 @pytest.mark.parametrize(
@@ -452,19 +452,19 @@ async def test_a_request_in_flight_waits_and_resends_with_the_same_key(
         PublishResult(status="published", permalink=PERMALINK),
     ]
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]), FakePublisher(results=results))
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
     assert rig.sleeps == [waited]
     assert [call["key"] for call in rig.publisher.calls] == ["p1", "p1"]
-    assert status(rig, "p1") == "published"
+    assert await status(rig, "p1") == "published"
 
 
 async def test_a_pending_post_keeps_its_images_served_after_others_push_it_out() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED]), max_images=3)
-    post = rig.add_post("p1", slides=2)
+    post = await rig.add_post("p1", slides=2)
     for _ in range(5):
         rig.images.add(b"newer")
     token = post.images[0].path.removeprefix("/media/").removesuffix(".jpg")
@@ -485,13 +485,13 @@ async def test_the_whole_flow_runs_offline_with_the_mock_publisher() -> None:
         MockPublisher(delay_s=0),
         MOCK_ACCOUNT_ID,
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
     assert PERMALINK_PREFIX in rig.said[-1]
-    assert status(rig, "p1") == "published"
+    assert await status(rig, "p1") == "published"
 
 
 def test_the_clock_is_only_used_for_created_at() -> None:
@@ -501,12 +501,12 @@ def test_the_clock_is_only_used_for_created_at() -> None:
 async def test_a_number_picks_the_post_that_was_listed_even_if_the_list_changed() -> None:
     which = text_reply("¿Cuál subo? 1) … 2) … 3) …")
     rig = Rig(ScriptedModel(replies=[approve("p1"), which, approve("p2"), STARTED]))
-    first = rig.add_post("p1")
-    rig.add_post("p2")
-    rig.add_post("p3")
+    first = await rig.add_post("p1")
+    await rig.add_post("p2")
+    await rig.add_post("p3")
 
     await rig.say("subilo")
-    rig.store.replace(first)  # a remake retired p1 after the Owner saw the numbered list
+    await rig.store.replace(first)  # a remake retired p1 after the Owner saw the numbered list
     await rig.say("la segunda")  # "2" was p2 in that list
     await rig.finish()
 
@@ -516,12 +516,12 @@ async def test_a_number_picks_the_post_that_was_listed_even_if_the_list_changed(
 async def test_a_listed_post_that_is_no_longer_pending_is_not_approved_by_its_number() -> None:
     which = text_reply("¿Cuál subo? 1) … 2) … 3) …")
     rig = Rig(ScriptedModel(replies=[approve("p1"), which, approve("p3"), ASK]))
-    rig.add_post("p1")
-    chosen = rig.add_post("p2")
-    rig.add_post("p3")
+    await rig.add_post("p1")
+    chosen = await rig.add_post("p2")
+    await rig.add_post("p3")
 
     await rig.say("subilo")
-    rig.store.replace(chosen)
+    await rig.store.replace(chosen)
     await rig.say("la segunda")  # p2 is gone; the model must not slide to another post
     await rig.finish()
 
@@ -544,7 +544,7 @@ async def test_when_the_model_is_down_the_owner_still_hears_how_it_ended(
         ScriptedModel(replies=[approve("p1"), STARTED]),
         FakePublisher(results=[outcome], gate=gate),
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     rig.model.fail = True
@@ -578,13 +578,13 @@ async def test_the_owner_named_for_the_shared_account_publishes_as_before() -> N
         ScriptedModel(replies=[approve("p1"), STARTED, LIVE]),
         shared_account=SharedAccountGuard(SENDER, open_when_unset=False),
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
     assert [call["account_id"] for call in rig.publisher.calls] == [ACCOUNT_ID]
-    assert status(rig, "p1") == "published"
+    assert await status(rig, "p1") == "published"
 
 
 @pytest.mark.parametrize("owner", [OTHER_OWNER, None])
@@ -595,14 +595,14 @@ async def test_another_owners_approval_in_words_publishes_nothing_and_is_not_con
         ScriptedModel(replies=[approve("p1"), NOT_CONNECTED]),
         shared_account=SharedAccountGuard(owner, open_when_unset=False),
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     with caplog.at_level(logging.WARNING, logger="app.posts.publish"):
         await rig.say("subilo")
         await rig.finish()
 
     assert rig.publisher.calls == []
-    assert status(rig, "p1") == "pending_approval"
+    assert await status(rig, "p1") == "pending_approval"
     result = rig.model.calls[1][-1]
     assert result["type"] == "function_result"
     assert json.loads(result["result"]) == {"error": "need_ig"}
@@ -657,7 +657,7 @@ def processing_rig(statuses: list[PublishResult | Exception], *replies: object) 
 
 async def test_a_post_still_processing_that_goes_live_sends_the_link_once() -> None:
     rig = processing_rig([LIVE_NOW], LIVE)
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
@@ -678,12 +678,12 @@ async def test_a_post_still_processing_that_fails_offers_reintentar_and_it_publi
         LIVE,
     )
     rig.publisher.results = [STILL_PENDING, LIVE_NOW]
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
-    assert status(rig, "p1") == "failed"
+    assert await status(rig, "p1") == "failed"
     assert rig.said[-1] == FAILED_AGAIN.text
     assert rig.channel.buttons[-1][2] == ["post_retry:p1"]
 
@@ -693,13 +693,13 @@ async def test_a_post_still_processing_that_fails_offers_reintentar_and_it_publi
     await rig.chat.handler.handle(tap, rig.channel)
     await rig.finish()
 
-    assert status(rig, "p1") == "published"
+    assert await status(rig, "p1") == "published"
     assert [call["key"] for call in rig.publisher.calls] == ["p1", "p1-r2"]
 
 
 async def test_follow_up_checks_grow_apart_and_stop_at_the_first_final_outcome() -> None:
     rig = processing_rig([STILL_PENDING, STILL_PENDING, LIVE_NOW], LIVE)
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
@@ -707,7 +707,7 @@ async def test_follow_up_checks_grow_apart_and_stop_at_the_first_final_outcome()
     assert rig.sleeps == list(FOLLOW_UP_WAITS_S[:3])
     assert tuple(sorted(FOLLOW_UP_WAITS_S)) == FOLLOW_UP_WAITS_S
     assert len(rig.publisher.checked) == 3
-    assert status(rig, "p1") == "published"
+    assert await status(rig, "p1") == "published"
 
 
 @pytest.mark.parametrize(
@@ -717,14 +717,14 @@ async def test_a_check_that_errors_is_tried_at_the_next_interval_and_reports_not
     error: Exception,
 ) -> None:
     rig = processing_rig([error, LIVE_NOW], LIVE)
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
 
     assert rig.said == [STARTED.text, PROCESSING.text, f"{LIVE.text}\n{PERMALINK}"]
     assert rig.sleeps == list(FOLLOW_UP_WAITS_S[:2])
-    assert status(rig, "p1") == "published"
+    assert await status(rig, "p1") == "published"
 
 
 async def test_a_post_with_no_provider_id_is_asked_for_with_its_own_key() -> None:
@@ -734,7 +734,7 @@ async def test_a_post_with_no_provider_id_is_asked_for_with_its_own_key() -> Non
         ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, LIVE]),
         FakePublisher(results=results, statuses=[LIVE_NOW]),
     )
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
@@ -742,13 +742,13 @@ async def test_a_post_with_no_provider_id_is_asked_for_with_its_own_key() -> Non
     # The follow-up's replay gave the post's id, so the next check reads it instead.
     assert [call["key"] for call in rig.publisher.calls] == ["p1", "p1", "p1"]
     assert rig.publisher.checked == ["ext-1"]
-    assert status(rig, "p1") == "published"
+    assert await status(rig, "p1") == "published"
 
 
 @pytest.mark.parametrize("kind", ["image", "carousel", "reel"])
 async def test_every_format_is_followed_up(kind: str) -> None:
     rig = processing_rig([LIVE_NOW], LIVE)
-    post = rig.add_post("p1", slides=3 if kind == "carousel" else 1)
+    post = await rig.add_post("p1", slides=3 if kind == "carousel" else 1)
     if kind == "reel":
         post.video = PostVideo("/media/v1.mp4", b"mp4")
 
@@ -777,11 +777,13 @@ async def test_two_posts_still_processing_are_followed_independently() -> None:
         ]
     )
     rig = Rig(ScriptedModel(replies=[text_reply("ok")]), publisher)
-    p1, p2 = rig.add_post("p1"), rig.add_post("p2")
+    p1, p2 = await rig.add_post("p1"), await rig.add_post("p2")
 
-    assert rig.chat.lifecycle.approve(SENDER, "p1") and rig.chat.lifecycle.approve(SENDER, "p2")
-    rig.publishing.publish_approved(SENDER, "p1", rig.channel, drop_event)
-    rig.publishing.publish_approved(SENDER, "p2", rig.channel, drop_event)
+    assert await rig.chat.lifecycle.approve(SENDER, "p1") and await rig.chat.lifecycle.approve(
+        SENDER, "p2"
+    )
+    await rig.publishing.publish_approved(SENDER, "p1", rig.channel, drop_event)
+    await rig.publishing.publish_approved(SENDER, "p2", rig.channel, drop_event)
     await rig.finish()
 
     assert sorted(publisher.checked) == ["ext-p1", "ext-p2"]
@@ -799,7 +801,7 @@ LIVE_NO_LINK = PublishResult(
 
 async def test_a_post_live_whose_link_never_comes_ends_published_not_unconfirmed() -> None:
     rig = processing_rig([LIVE_NO_LINK], LIVE)
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
 
     await rig.say("subilo")
     await rig.finish()
@@ -826,7 +828,7 @@ class BusyInstancePublisher(FakePublisher):
 
 async def test_a_post_still_processing_keeps_its_media_served_at_every_check() -> None:
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED, PROCESSING, LIVE]), max_images=2)
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
     rig.publisher = rig.publishing._publisher = BusyInstancePublisher(
         rig.images, post.images[0].path
     )

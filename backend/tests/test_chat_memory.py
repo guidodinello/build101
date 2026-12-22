@@ -37,16 +37,18 @@ def tool_result(model: ScriptedModel, call: int) -> dict[str, object]:
     return json.loads(model.calls[call][-1]["result"])
 
 
-def yes_names(chat: Chat) -> str | None:
+async def yes_names(chat: Chat) -> str | None:
     """The post a bare "sí" would approve now: the one the last reply asked to publish."""
-    return chat.lifecycle.approval_for(SENDER, "sí", attached=False, recent_photos=[]).post_id
+    return (
+        await chat.lifecycle.approval_for(SENDER, "sí", attached=False, recent_photos=[])
+    ).post_id
 
 
-def add_pending_post(chat: Chat, created_at: datetime | None = None) -> Post:
+async def add_pending_post(chat: Chat, created_at: datetime | None = None) -> Post:
     post = Post(POST_ID, SENDER, [PostImage("/media/x.jpg", b"jpeg")], "Mesa de roble")
     if created_at:
         post.created_at = created_at
-    chat.lifecycle.add(post)
+    await chat.lifecycle.add(post)
     return post
 
 
@@ -69,7 +71,7 @@ async def test_a_yes_to_the_publish_question_publishes(monkeypatch: pytest.Monke
     await chat.handler.handle(message("text", text="sí"), channel)
 
     assert tool_result(model, 4)["status"] == "publishing"
-    assert chat.lifecycle.get(SENDER, POST_ID).status != "pending_approval"
+    assert (await chat.lifecycle.get(SENDER, POST_ID)).status != "pending_approval"
 
 
 async def test_a_yes_to_another_question_publishes_nothing(
@@ -92,20 +94,20 @@ async def test_a_yes_to_another_question_publishes_nothing(
     await chat.handler.handle(message("text", text="sí"), channel)
 
     assert tool_result(model, 4) == {"error": "approval_not_explicit"}
-    assert chat.lifecycle.get(SENDER, POST_ID).status == "pending_approval"
+    assert (await chat.lifecycle.get(SENDER, POST_ID)).status == "pending_approval"
 
 
 async def test_a_fallback_publish_question_counts_too() -> None:
     model = ScriptedModel(fail=True)
     chat, _ = build(model)
-    add_pending_post(chat)
+    await add_pending_post(chat)
 
     sent = PostSent(POST_ID, 1, "photos", ("f1",), (), "Texto")
 
     await chat.notify(SENDER, sent, FakeChannel())  # "¿Lo subo o le cambio algo?"
-    assert yes_names(chat) == POST_ID
+    assert await yes_names(chat) == POST_ID
     await chat.notify(SENDER, StaleButton(), FakeChannel())  # a newer message asks nothing
-    assert yes_names(chat) is None
+    assert await yes_names(chat) is None
 
 
 async def test_older_unused_photos_do_not_block_an_approval() -> None:
@@ -113,7 +115,7 @@ async def test_older_unused_photos_do_not_block_an_approval() -> None:
     model = ScriptedModel(replies=[approve, text_reply("¡Dale, lo subo! ⏳"), text_reply("Listo")])
     chat, _ = build(model)
     chat.photos.add(SENDER, make_image((100, 100)), None)
-    add_pending_post(chat, created_at=datetime.now(LOCAL_TZ) + timedelta(seconds=1))
+    await add_pending_post(chat, created_at=datetime.now(LOCAL_TZ) + timedelta(seconds=1))
 
     await chat.handler.handle(message("text", text="subilo"), FakeChannel())
 
@@ -124,7 +126,7 @@ async def test_photos_sent_after_the_post_make_subilas_a_new_request() -> None:
     approve = call_reply("approve_post", post_id=POST_ID, next="publish_now")
     model = ScriptedModel(replies=[approve, text_reply("¿Armo uno nuevo?")])
     chat, _ = build(model)
-    add_pending_post(chat, created_at=datetime.now(LOCAL_TZ) - timedelta(minutes=1))
+    await add_pending_post(chat, created_at=datetime.now(LOCAL_TZ) - timedelta(minutes=1))
     chat.photos.add(SENDER, make_image((100, 100)), None)
 
     await chat.handler.handle(message("text", text="subilas así"), FakeChannel())
@@ -186,7 +188,7 @@ async def test_update_brand_needs_the_database() -> None:
 async def test_list_posts_shows_each_post_and_its_status() -> None:
     model = ScriptedModel(replies=[call_reply("list_posts"), text_reply("Tenés uno pendiente")])
     chat, _ = build(model)
-    add_pending_post(chat)
+    await add_pending_post(chat)
 
     await chat.handler.handle(message("text", text="¿qué tengo pendiente?"), FakeChannel())
 
@@ -343,7 +345,7 @@ async def test_a_failure_after_a_publish_started_says_it_is_being_published() ->
     approve = call_reply("approve_post", post_id=POST_ID, next="publish_now")
     model = ScriptedModel(replies=[approve], fail_after=1)
     chat, background = build(model)
-    add_pending_post(chat)
+    await add_pending_post(chat)
     channel = FakeChannel()
 
     await chat.handler.handle(message("text", text="subilo"), channel)
@@ -372,7 +374,7 @@ async def test_a_publish_matters_more_than_a_note_when_both_started() -> None:
     approve = call_reply("approve_post", "call_2", post_id=POST_ID, next="publish_now")
     model = ScriptedModel(replies=[remember, approve], fail_after=2)
     chat, background = build(model, notes=InMemoryNotes())
-    add_pending_post(chat)
+    await add_pending_post(chat)
     channel = FakeChannel()
 
     await chat.handler.handle(

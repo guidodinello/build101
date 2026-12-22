@@ -73,7 +73,7 @@ class VideoMaker:
         self._videos_today: dict[str, tuple[date, int]] = {}
         self._background = background
 
-    def create_video(
+    async def create_video(
         self, sender: str, arguments: dict[str, Any], channel: ChannelPort, notify: Notify
     ) -> dict[str, Any]:
         """Check the guards and start the generation; the result goes back to the model."""
@@ -81,7 +81,7 @@ class VideoMaker:
             args = CreateVideoArgs.model_validate(arguments)
         except ValidationError as exc:
             return {"error": "invalid_arguments", "detail": str(exc)}
-        source = self._posts.approvable_post(sender, args.post_id)
+        source = await self._posts.approvable_post(sender, args.post_id)
         if isinstance(source, dict):
             return source
         if source.video is not None:
@@ -148,7 +148,7 @@ class VideoMaker:
         try:
             video = await self._video_gen.generate(prompt, [photos[0].data])
             path = self._videos.add(video.data)
-            self._posts.add(
+            await self._posts.add(
                 Post(
                     post_id,
                     sender,

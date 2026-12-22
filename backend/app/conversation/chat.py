@@ -72,7 +72,7 @@ class ChatHandler:
                 reply = messages_es.REPLY_FAILED
             if reply is not None:
                 sent_id = await channel.send_text(message.sender, reply)
-                self._turns.note_sent(message.sender, sent_id)
+                await self._turns.note_sent(message.sender, sent_id)
 
     async def _answer(
         self, message: InboundMessage, photos: list[Photo], channel: ChannelPort
@@ -135,7 +135,7 @@ class ChatHandler:
                     attached=True,
                 )
                 sent_id = await channel.send_text(sender, reply)
-                self._turns.note_sent(sender, sent_id)
+                await self._turns.note_sent(sender, sent_id)
             else:
                 event = PhotosReceived(tuple(photo.id for photo in photos))
                 await self._turns.event_turn(sender, event, channel, last_message_id)

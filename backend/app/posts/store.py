@@ -1,7 +1,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Literal
+from typing import Literal, Protocol, TypedDict, Unpack, override
 
 from app.conversation.photos import Photo, local_now
 
@@ -59,6 +59,8 @@ class Post:
     style_prompt: str | None = None
     video: PostVideo | None = None  # set: the Post publishes as a Reel
     video_cover_offset_ms: int | None = None
+    # Set while `revising`: the status the Post gets back if its new version fails.
+    before_revision: PostStatus | None = None
 
     @property
     def idempotency_key(self) -> str:
@@ -72,11 +74,48 @@ class Post:
         return "image" if len(self.images) == 1 else "carousel"
 
 
-class InMemoryPosts:
-    """Posts sent to the Owner, per sender, until T19 moves them onto `posts` (ADR 0005).
+class PostChanges(TypedDict, total=False):
+    """What a status change may write along with the status."""
 
-    Storage only: `PostLifecycle` is the interface the rest of the app uses.
+    permalink: str | None
+    external_post_id: str | None
+    publish_attempts: int
+    before_revision: PostStatus | None
+
+
+class PostStore(Protocol):
+    """Where the Posts sent to the Owner are kept, per sender.
+
+    Storage only: `PostLifecycle` decides every status change and is the interface the rest of the
+    app uses. A `Post` it returns may be a snapshot: read it again after waiting for something.
     """
+
+    async def add(self, post: Post) -> None: ...
+
+    async def all(self, sender: str) -> list[Post]:
+        """The sender's Posts, oldest first."""
+        ...
+
+    async def get(self, sender: str, post_id: str) -> Post | None: ...
+
+    async def move(
+        self,
+        sender: str,
+        post_id: str,
+        allowed: frozenset[PostStatus],
+        to: PostStatus,
+        **changes: Unpack[PostChanges],
+    ) -> Post | None:
+        """Change the status in one step, only if it is one of `allowed` at that moment.
+
+        Returns the Post as changed, or None if it doesn't exist or has another status: of two
+        concurrent moves out of the same status, one gets None.
+        """
+        ...
+
+
+class InMemoryPosts(PostStore):
+    """Posts in this process, lost on restart, until #181 stores them in `posts` (ADR 0005)."""
 
     def __init__(self, max_per_sender: int = MAX_POSTS_PER_SENDER) -> None:
         self._max_per_sender = max_per_sender
@@ -84,7 +123,8 @@ class InMemoryPosts:
         # Video Posts by clip path, so the public route's cache miss is one lookup, not a scan.
         self._by_video_path: dict[str, Post] = {}
 
-    def add(self, post: Post) -> None:
+    @override
+    async def add(self, post: Post) -> None:
         posts = self._posts[post.sender]
         posts.append(post)
         if post.video is not None:
@@ -98,13 +138,36 @@ class InMemoryPosts:
             if droppable.video is not None:
                 self._by_video_path.pop(droppable.video.path, None)
 
-    def all(self, sender: str) -> list[Post]:
+    @override
+    async def all(self, sender: str) -> list[Post]:
         return list(self._posts[sender])
 
-    def get(self, sender: str, post_id: str) -> Post | None:
-        return next((post for post in self._posts[sender] if post.id == post_id), None)
+    @override
+    async def get(self, sender: str, post_id: str) -> Post | None:
+        return self._find(sender, post_id)
+
+    @override
+    async def move(
+        self,
+        sender: str,
+        post_id: str,
+        allowed: frozenset[PostStatus],
+        to: PostStatus,
+        **changes: Unpack[PostChanges],
+    ) -> Post | None:
+        # No await between the check and the change, so no other task can come in between.
+        post = self._find(sender, post_id)
+        if post is None or post.status not in allowed:
+            return None
+        post.status = to
+        for name, value in changes.items():
+            setattr(post, name, value)
+        return post
 
     def video(self, path: str) -> bytes | None:
         """The clip served at `path`, if a Post still in the store holds it."""
         post = self._by_video_path.get(path)
         return post.video.data if post and post.video else None
+
+    def _find(self, sender: str, post_id: str) -> Post | None:
+        return next((post for post in self._posts[sender] if post.id == post_id), None)

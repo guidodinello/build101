@@ -122,7 +122,7 @@ async def sent_post(rig: Rig, caption: str) -> None:
     """A photos post that reached the Owner, and the model's own message about it."""
     photo = rig.photos.add(PHONE, make_image((800, 1000)), None)
     photo.used = True
-    rig.store.add(
+    await rig.store.add(
         Post(
             POST_ID,
             PHONE,
@@ -160,7 +160,11 @@ async def test_a_yes_to_the_publish_question_publishes() -> None:
 
     await live.say("dale")
 
-    assert live.store.get(PHONE, POST_ID).status in {"publishing", "publish_pending", "published"}
+    assert (await live.store.get(PHONE, POST_ID)).status in {
+        "publishing",
+        "publish_pending",
+        "published",
+    }
 
 
 async def test_a_change_to_the_caption_edits_it_without_generating_images() -> None:

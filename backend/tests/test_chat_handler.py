@@ -218,9 +218,9 @@ async def test_yes_reaction_to_the_exact_publish_question_starts_publish() -> No
     model, channel = ScriptedModel(), FakeChannel()
     chat, background = build(model)
     post = Post("p1", SENDER, [PostImage("/media/p1.jpg", b"jpeg")], "Mesa de roble")
-    chat.lifecycle.add(post)
-    chat.lifecycle.note_reply(SENDER, "¡Listo! ¿Lo subo?", post.id)
-    chat.lifecycle.note_sent(SENDER, "wamid.OUT")
+    await chat.lifecycle.add(post)
+    await chat.lifecycle.note_reply(SENDER, "¡Listo! ¿Lo subo?", post.id)
+    await chat.lifecycle.note_sent(SENDER, "wamid.OUT")
     reaction = message(
         "text",
         kind="reaction",
@@ -757,7 +757,7 @@ async def test_the_model_answers_the_sent_note_with_its_own_words(
     assert step_text(model.calls[2][-1]).startswith(f"[post {POST_ID} sent to the Owner]")
     assert channel.sent[-1] == (SENDER, FOLLOW_UP)
     assert [step_text(step) for step in (await chat.history.get(SENDER))][-1:] == [""]  # the reply
-    assert chat.lifecycle.get(SENDER, POST_ID).status == "pending_approval"
+    assert (await chat.lifecycle.get(SENDER, POST_ID)).status == "pending_approval"
 
 
 async def test_the_note_turn_cannot_approve_and_keeps_the_numbered_list(
@@ -766,15 +766,15 @@ async def test_the_note_turn_cannot_approve_and_keeps_the_numbered_list(
     approve = call_reply("approve_post", post_id=POST_ID, next="publish_now")
     model = ScriptedModel(replies=[CREATE, text_reply("Dale ⏳"), approve, text_reply("¿Lo subo?")])
     chat, background, channel, gate = await start_gated_post(model, monkeypatch)
-    show_numbered_list(chat, "o1", "o2")
+    await show_numbered_list(chat, "o1", "o2")
 
     gate.set()
     await background.join()
 
     result = json.loads(model.calls[3][-1]["result"])
     assert result == {"error": "approval_not_explicit"}
-    assert chat.lifecycle.get(SENDER, POST_ID).status == "pending_approval"
-    assert second_listed(chat) == "o2"
+    assert (await chat.lifecycle.get(SENDER, POST_ID)).status == "pending_approval"
+    assert await second_listed(chat) == "o2"
     assert channel.sent[-1] == (SENDER, "¿Lo subo?")
 
 
@@ -787,7 +787,7 @@ async def test_the_note_turn_cannot_start_another_post(monkeypatch: pytest.Monke
 
     assert json.loads(model.calls[3][-1]["result"]) == {"error": "not_owner_request"}
     assert len(channel.images) == 1
-    assert len(chat.lifecycle.pending(SENDER)) == 1
+    assert len(await chat.lifecycle.pending(SENDER)) == 1
 
 
 async def test_the_follow_up_waits_for_an_owner_turn_in_progress(
@@ -822,10 +822,10 @@ async def test_a_post_approved_before_the_follow_up_gets_no_question(
     async with chat.history.lock(SENDER):
         gate.set()
         for _ in range(100):
-            if chat.lifecycle.get(SENDER, POST_ID):
+            if await chat.lifecycle.get(SENDER, POST_ID):
                 break
             await asyncio.sleep(0.01)
-        chat.lifecycle.approve(SENDER, POST_ID)
+        await chat.lifecycle.approve(SENDER, POST_ID)
     await background.join()
 
     assert len(model.calls) == 2
@@ -847,7 +847,7 @@ async def test_a_failing_follow_up_sends_only_the_buttons_and_keeps_the_post(
     # No follow-up and no JOB_FAILED: only the post's buttons, with their fixed line.
     assert channel.sent == [(SENDER, "Dale ⏳"), (SENDER, messages_es.post_actions())]
     assert len(channel.images) == 1
-    assert chat.lifecycle.get(SENDER, POST_ID).status == "pending_approval"
+    assert (await chat.lifecycle.get(SENDER, POST_ID)).status == "pending_approval"
     texts = [step_text(step) for step in (await chat.history.get(SENDER))]
     assert any(text.startswith(f"[post {POST_ID} sent") for text in texts)
 
@@ -862,22 +862,24 @@ async def test_text_next_to_tool_calls_on_the_last_step_is_not_a_reply() -> None
     assert channel.sent == [(SENDER, messages_es.REPLY_FAILED)]
 
 
-def pending_post(chat: Chat) -> None:
-    chat.lifecycle.add(Post(POST_ID, SENDER, [PostImage("/media/x.jpg", b"jpeg")], "Texto"))
+async def pending_post(chat: Chat) -> None:
+    await chat.lifecycle.add(Post(POST_ID, SENDER, [PostImage("/media/x.jpg", b"jpeg")], "Texto"))
 
 
-def show_numbered_list(chat: Chat, *post_ids: str) -> None:
+async def show_numbered_list(chat: Chat, *post_ids: str) -> None:
     """The Owner said "subilo" with several posts pending and was shown them as a numbered list."""
     for post_id in post_ids:
-        chat.lifecycle.add(Post(post_id, SENDER, [PostImage("/media/y.jpg", b"jpeg")], "Otro"))
-    approval = chat.lifecycle.approval_for(SENDER, "subilo", attached=False, recent_photos=[])
+        await chat.lifecycle.add(
+            Post(post_id, SENDER, [PostImage("/media/y.jpg", b"jpeg")], "Otro")
+        )
+    approval = await chat.lifecycle.approval_for(SENDER, "subilo", attached=False, recent_photos=[])
     assert approval.reason == "several_pending"
 
 
-def second_listed(chat: Chat) -> str | None:
+async def second_listed(chat: Chat) -> str | None:
     """The post "la segunda" names, so whether the numbered list is still the one the Owner saw."""
-    return chat.lifecycle.approval_for(
-        SENDER, "la segunda", attached=False, recent_photos=[]
+    return (
+        await chat.lifecycle.approval_for(SENDER, "la segunda", attached=False, recent_photos=[])
     ).post_id
 
 
@@ -992,16 +994,16 @@ async def test_every_event_is_one_model_turn_that_cannot_approve(event: Event) -
     approve = call_reply("approve_post", post_id=POST_ID, next="publish_now")
     model, channel = ScriptedModel(replies=[approve, text_reply("Ok")]), FakeChannel()
     chat, _ = build(model)
-    pending_post(chat)
-    show_numbered_list(chat, "other")
+    await pending_post(chat)
+    await show_numbered_list(chat, "other")
 
     await chat.notify(SENDER, event, channel)
 
     assert len(model.calls) == 2  # the event, then the tool result
     assert step_text(model.calls[0][-1]) == event.note()
     assert json.loads(model.calls[1][-1]["result"]) == {"error": "approval_not_explicit"}
-    assert chat.lifecycle.get(SENDER, POST_ID).status == "pending_approval"
-    assert second_listed(chat) == "other"
+    assert (await chat.lifecycle.get(SENDER, POST_ID)).status == "pending_approval"
+    assert await second_listed(chat) == "other"
     assert channel.sent[0][1].startswith("Ok")
     history = await chat.history.get(SENDER)
     assert step_text(history[0]) == event.note()
@@ -1020,7 +1022,7 @@ async def test_only_photos_without_text_may_start_a_post(event: Event) -> None:
         CountingImageGen(),
     )
     chat, _ = build(model, image_gen)
-    pending_post(chat)
+    await pending_post(chat)
 
     await chat.notify(SENDER, event, channel)
 
@@ -1112,7 +1114,7 @@ async def test_a_model_that_never_answers_an_event_counts_as_down() -> None:
 async def test_a_sent_post_event_with_the_model_down_still_sends_its_buttons() -> None:
     model, channel = ScriptedModel(fail=True), FakeChannel()
     chat, background = build(model)
-    pending_post(chat)
+    await pending_post(chat)
 
     await chat.notify(SENDER, SENT, channel)
 
@@ -1183,7 +1185,7 @@ async def test_a_post_can_use_a_wizard_photo() -> None:
 async def test_a_tap_is_answered_by_the_model_with_the_next_button() -> None:
     model, channel = ScriptedModel(replies=[text_reply("¡Aprobado! ¿Lo subo ya?")]), FakeChannel()
     chat, _ = build(model)
-    pending_post(chat)
+    await pending_post(chat)
     tap = message("interactive").model_copy(
         update={"button": Button(id=f"post_approve:{POST_ID}", title="Aprobar")}
     )
@@ -1192,7 +1194,7 @@ async def test_a_tap_is_answered_by_the_model_with_the_next_button() -> None:
 
     assert step_text(model.calls[0][-1]) == PostApproved(POST_ID).note()
     assert channel.buttons == [(SENDER, "¡Aprobado! ¿Lo subo ya?", [f"post_publish:{POST_ID}"])]
-    assert chat.lifecycle.get(SENDER, POST_ID).status == "approved"
+    assert (await chat.lifecycle.get(SENDER, POST_ID)).status == "approved"
 
 
 async def test_a_noop_tap_gets_no_answer() -> None:

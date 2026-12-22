@@ -20,13 +20,15 @@ async def answer_with_a_yes(question: str, yes: str) -> tuple[dict[str, str], st
     """The tool result the model got for `approve_post` after `yes`, and the post's status."""
     model = ScriptedModel(replies=[text_reply(question), APPROVE, text_reply("ok")])
     chat, _ = build(model)
-    chat.lifecycle.add(Post(POST_ID, SENDER, [PostImage("/media/a.jpg", b"x")], "Mesa de roble"))
+    await chat.lifecycle.add(
+        Post(POST_ID, SENDER, [PostImage("/media/a.jpg", b"x")], "Mesa de roble")
+    )
     channel = FakeChannel()
 
     await chat.handler.handle(message("text", text="¿cómo quedó?"), channel)
     await chat.handler.handle(message("text", text=yes), channel)
 
-    post = chat.lifecycle.get(SENDER, POST_ID)
+    post = await chat.lifecycle.get(SENDER, POST_ID)
     assert post
     return json.loads(model.calls[-1][-1]["result"]), post.status
 
@@ -104,7 +106,7 @@ async def test_subilo_or_a_yes_during_a_revision_publishes_nothing(words: str) -
         style="design",
         source_photos=[photo],
     )
-    chat.lifecycle.add(old)
+    await chat.lifecycle.add(old)
 
     await chat.handler.handle(message("text", text="¿cómo quedó?"), channel)
     await chat.handler.handle(message("text", text="cambiale el fondo a verde"), channel)
@@ -115,8 +117,8 @@ async def test_subilo_or_a_yes_during_a_revision_publishes_nothing(words: str) -
     gate.set()
     await background.join()
     assert old.status == "replaced"
-    assert [post.id for post in chat.lifecycle.pending(SENDER)] != [POST_ID]
-    assert len(chat.lifecycle.pending(SENDER)) == 1
+    assert [post.id for post in await chat.lifecycle.pending(SENDER)] != [POST_ID]
+    assert len(await chat.lifecycle.pending(SENDER)) == 1
 
 
 async def test_a_yes_to_publishing_later_gets_the_typed_form_s_answer() -> None:
@@ -147,7 +149,9 @@ async def test_a_verbatim_event_after_the_publish_question_disarms_a_bare_yes(
 ) -> None:
     model = ScriptedModel(replies=[text_reply("¿Lo subo?"), APPROVE, text_reply("ok")])
     chat, _ = build(model)
-    chat.lifecycle.add(Post(POST_ID, SENDER, [PostImage("/media/a.jpg", b"x")], "Mesa de roble"))
+    await chat.lifecycle.add(
+        Post(POST_ID, SENDER, [PostImage("/media/a.jpg", b"x")], "Mesa de roble")
+    )
     channel = FakeChannel()
     await chat.handler.handle(message("text", text="¿cómo quedó?"), channel)
 
@@ -155,7 +159,7 @@ async def test_a_verbatim_event_after_the_publish_question_disarms_a_bare_yes(
     await chat.handler.handle(message("text", text="sí"), channel)
 
     assert json.loads(model.calls[-1][-1]["result"]) == {"error": "approval_not_explicit"}
-    post = chat.lifecycle.get(SENDER, POST_ID)
+    post = await chat.lifecycle.get(SENDER, POST_ID)
     assert post
     assert post.status == "pending_approval"
 
@@ -168,7 +172,9 @@ class Down(FakeChannel):
 async def test_a_verbatim_event_that_never_reached_the_owner_keeps_the_offer() -> None:
     model = ScriptedModel(replies=[text_reply("¿Lo subo?"), APPROVE, text_reply("ok")])
     chat, _ = build(model)
-    chat.lifecycle.add(Post(POST_ID, SENDER, [PostImage("/media/a.jpg", b"x")], "Mesa de roble"))
+    await chat.lifecycle.add(
+        Post(POST_ID, SENDER, [PostImage("/media/a.jpg", b"x")], "Mesa de roble")
+    )
     channel = FakeChannel()
     await chat.handler.handle(message("text", text="¿cómo quedó?"), channel)
 
@@ -177,6 +183,6 @@ async def test_a_verbatim_event_that_never_reached_the_owner_keeps_the_offer() -
     await chat.handler.handle(message("text", text="sí"), channel)
 
     assert "error" not in json.loads(model.calls[-1][-1]["result"])
-    post = chat.lifecycle.get(SENDER, POST_ID)
+    post = await chat.lifecycle.get(SENDER, POST_ID)
     assert post
     assert post.status != "pending_approval"

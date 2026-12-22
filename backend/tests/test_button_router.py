@@ -81,7 +81,7 @@ class Rig:
     async def notify(self, sender: str, event: object, channel: object) -> None:
         self.events.append(event)
 
-    def add_post(self, post_id: str, status: PostStatus = "pending_approval") -> Post:
+    async def add_post(self, post_id: str, status: PostStatus = "pending_approval") -> Post:
         photo = self.photos.add(SENDER, make_image((100, 100)), None)
         post = Post(
             post_id,
@@ -92,7 +92,7 @@ class Rig:
             brief="la mesa",
             source_photos=[photo],
         )
-        self.store.add(post)
+        await self.store.add(post)
         return post
 
     async def tap(self, button_id: str) -> object:
@@ -109,7 +109,7 @@ def rig() -> Rig:
 
 @pytest.mark.parametrize("button_id", ["nope", "variation_pick:p1:1", "post_schedule:p1", ""])
 async def test_unknown_or_unbuilt_buttons_are_stale(rig: Rig, button_id: str) -> None:
-    rig.add_post("p1", "approved")
+    await rig.add_post("p1", "approved")
 
     assert await rig.tap(button_id) == StaleButton()
 
@@ -124,7 +124,7 @@ async def test_brand_buttons_are_stale_without_a_database(rig: Rig) -> None:
 
 
 async def test_approve_works_once_and_offers_publish_now(rig: Rig) -> None:
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
 
     first = await rig.tap("post_approve:p1")
     second = await rig.tap("post_approve:p1")
@@ -136,14 +136,14 @@ async def test_approve_works_once_and_offers_publish_now(rig: Rig) -> None:
 
 
 async def test_publish_needs_an_approved_post(rig: Rig) -> None:
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     assert await rig.tap("post_publish:p1") == StaleButton()
     assert rig.publisher.keys == []
 
 
 async def test_publish_now_publishes_the_approved_post(rig: Rig) -> None:
-    post = rig.add_post("p1", "approved")
+    post = await rig.add_post("p1", "approved")
 
     event = await rig.tap("post_publish:p1")
     await rig.finish()
@@ -154,7 +154,7 @@ async def test_publish_now_publishes_the_approved_post(rig: Rig) -> None:
 
 
 async def test_retry_publishes_a_failed_post_under_a_new_key(rig: Rig) -> None:
-    post = rig.add_post("p1", "failed")
+    post = await rig.add_post("p1", "failed")
     post.publish_attempts = 1
 
     event = await rig.tap("post_retry:p1")
@@ -166,7 +166,7 @@ async def test_retry_publishes_a_failed_post_under_a_new_key(rig: Rig) -> None:
 
 
 async def test_discard_offers_another_and_replace_makes_it(rig: Rig) -> None:
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
 
     discarded = await rig.tap("post_discard:p1")
     replaced = await rig.tap("post_replace:p1")
@@ -176,12 +176,12 @@ async def test_discard_offers_another_and_replace_makes_it(rig: Rig) -> None:
     assert post.status == "discarded"
     assert [button.id for button in buttons(discarded)] == ["post_replace:p1", "noop"]
     assert isinstance(replaced, PostStarted) and replaced.origin == "Sí, otro"
-    new = rig.store.get(SENDER, replaced.post_id)
+    new = await rig.store.get(SENDER, replaced.post_id)
     assert new is not None and new.brief == "la mesa"
 
 
 async def test_change_tells_the_model_which_post_to_remake(rig: Rig) -> None:
-    rig.add_post("p1")
+    await rig.add_post("p1")
 
     event = await rig.tap("post_change:p1")
 
@@ -196,7 +196,7 @@ async def test_photo_post_makes_a_post_from_the_photos_as_they_are(rig: Rig) -> 
     await rig.finish()
 
     assert isinstance(event, PostStarted)
-    post = rig.store.get(SENDER, event.post_id)
+    post = await rig.store.get(SENDER, event.post_id)
     assert post is not None
     assert (post.style, [p.id for p in post.source_photos]) == ("photos", [photo.id])
 
@@ -216,8 +216,8 @@ async def test_photo_post_with_photos_that_expired(rig: Rig) -> None:
 async def test_the_old_buttons_of_a_post_being_revised_publish_nothing(
     rig: Rig, status: PostStatus, button_id: str
 ) -> None:
-    post = rig.add_post("p1", status)
-    rig.store.begin_revision(SENDER, "p1")
+    post = await rig.add_post("p1", status)
+    await rig.store.begin_revision(SENDER, "p1")
 
     event = await rig.tap(button_id)
     await rig.finish()
@@ -230,9 +230,9 @@ async def test_the_old_buttons_of_a_post_being_revised_publish_nothing(
 
 
 async def test_subilo_can_still_publish_an_approved_post(rig: Rig) -> None:
-    rig.add_post("p1", "approved")
+    await rig.add_post("p1", "approved")
 
-    assert [post.id for post in rig.store.pending(SENDER)] == ["p1"]
+    assert [post.id for post in await rig.store.pending(SENDER)] == ["p1"]
 
 
 OTHER_OWNER = "59899000009"
@@ -240,7 +240,7 @@ OTHER_OWNER = "59899000009"
 
 async def test_the_owner_of_the_shared_account_publishes_with_a_tap() -> None:
     rig = Rig(SharedAccountGuard(SENDER, open_when_unset=False))
-    post = rig.add_post("p1", "approved")
+    post = await rig.add_post("p1", "approved")
 
     event = await rig.tap("post_publish:p1")
     await rig.finish()
@@ -256,7 +256,7 @@ async def test_another_owners_tap_publishes_nothing_and_is_not_connected(
     status: PostStatus, button_id: str
 ) -> None:
     rig = Rig(SharedAccountGuard(OTHER_OWNER, open_when_unset=False))
-    post = rig.add_post("p1", status)
+    post = await rig.add_post("p1", status)
 
     event = await rig.tap(button_id)
     await rig.finish()
