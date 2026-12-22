@@ -13,15 +13,15 @@ description: >
 
 Provide a code review for the given pull request.
 
-"Project instructions" below means any `CLAUDE.md` (or equivalent agent-instruction file such as `AGENTS.md`) in the repo, plus accepted ADRs in `docs/decisions/`. If none of these apply to the changed files, skip the compliance checks and say so in the review body.
+"Project instructions" below means any `CLAUDE.md` (or equivalent agent-instruction file such as `AGENTS.md`) in the repo, plus every ADR in `docs/decisions/` that isn't superseded (proposed or accepted). If none of these apply to the changed files, skip the compliance checks and say so in the review body.
 
 To do this, follow these steps precisely:
 
 1. Use a Haiku agent to check if the pull request (a) is closed, (b) is a draft, or (c) does not need a code review (eg. because it is an automated pull request, or is very simple and obviously ok). If so, do not proceed. Do NOT skip based on a prior review already existing on the PR (including one from you) — multiple independent reviews (eg. from different models/harnesses run in parallel) are expected and each should post its own findings.
-2. Use another Haiku agent to give you a list of file paths to (but not the contents of) any relevant project-instruction files: the root CLAUDE.md / AGENTS.md (if one exists), any such files in the directories whose files the pull request modified, and the accepted ADRs in `docs/decisions/` (listed in `docs/decisions/README.md`) that relate to the change
+2. Use another Haiku agent to give you a list of file paths to (but not the contents of) any relevant project-instruction files: the root CLAUDE.md / AGENTS.md (if one exists), any such files in the directories whose files the pull request modified, and the ADRs in `docs/decisions/` that aren't superseded, proposed or accepted (listed in `docs/decisions/README.md`) that relate to the change
 3. Use a Haiku agent to view the pull request, and ask the agent to return a summary of the change
 4. Then, launch 5 parallel Sonnet agents to independently code review the change. The agents should do the following, then return a list of issues and the reason each issue was flagged (eg. CLAUDE.md adherence, bug, historical git context, etc.):
-   a. Agent #1: Audit the changes to make sure they comply with the project instructions and accepted ADRs from step 2. Note that CLAUDE.md-style files are guidance for an agent as it writes code, so not all instructions will be applicable during code review.
+   a. Agent #1: Audit the changes to make sure they comply with the project instructions and the ADRs from step 2. Note that CLAUDE.md-style files are guidance for an agent as it writes code, so not all instructions will be applicable during code review.
    b. Agent #2: Read the file changes in the pull request, then do a shallow scan for obvious bugs. Avoid reading extra context beyond the changes, focusing just on the changes themselves. Focus on large bugs, and avoid small issues and nitpicks. Ignore likely false positives.
    c. Agent #3: Read the git blame and history of the code modified, to identify any bugs in light of that historical context
    d. Agent #4: Read previous pull requests that touched these files, and check for any comments on those pull requests that may also apply to the current pull request.

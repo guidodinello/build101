@@ -142,11 +142,14 @@ jobs:
       # Audits the runtime closure the lock resolves for this runner (Linux), the
       # same one the Docker image gets. `uv audit` is still experimental and also
       # flags the Intel-Mac-only cryptography fork, so pip-audit reads an export.
+      # CVE-2026-137940 (Pillow 13.0.0, no fix on 2026-12-22) crashes ImageMath divide and
+      # modulo; the backend never uses ImageMath. Drop the ignore once a fixed Pillow is out.
       - name: pip-audit (backend)
         working-directory: backend
         run: |
           uv export -q --frozen --no-dev --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
-          uvx pip-audit@2.10.1 -r "$RUNNER_TEMP/requirements.txt" --require-hashes --disable-pip
+          uvx pip-audit@2.10.1 -r "$RUNNER_TEMP/requirements.txt" --require-hashes --disable-pip \
+            --ignore-vuln CVE-2026-137940
 
       - name: npm audit (frontend)
         working-directory: frontend
