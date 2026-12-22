@@ -172,7 +172,9 @@ class PostMaker:
         )
         kept = [image.data for image in old.images] if args.part == "caption" else None
         remake = Remake(previous_post(old, change=args.change), kept)
-        return await self._start(sender, create, old.source_photos, channel, notify, remake)
+        return await self._start(
+            sender, create, old.source_photos, channel, notify, remake, needs_lock=True
+        )
 
     async def remake(self, post: Post, channel: ChannelPort, notify: Notify) -> dict[str, Any]:
         """Another post from the same request as `post` ([Sí, otro] after [Descartar])."""
@@ -193,7 +195,10 @@ class PostMaker:
         channel: ChannelPort,
         notify: Notify,
         remake: Remake | None = None,
+        *,
+        needs_lock: bool = False,
     ) -> dict[str, Any]:
+        """`needs_lock`: start only if the post it replaces is still pending (a revision)."""
         if sender in self._generating:
             return {"error": "generation_in_progress"}
         keeps_images = remake is not None and remake.images is not None
@@ -213,10 +218,13 @@ class PostMaker:
         self._generating.add(sender)
         if args.replaces:
             try:
-                await self._posts.begin_revision(sender, args.replaces)
+                locked = await self._posts.begin_revision(sender, args.replaces)
             except BaseException:
                 self._generating.discard(sender)
                 raise
+            if needs_lock and not locked:
+                self._generating.discard(sender)
+                return {"error": "post_not_pending"}
         if generates:
             self._designs_today[sender] = (today, designs_today + 1)
         for photo in photos:

@@ -1386,3 +1386,31 @@ async def test_a_failed_lock_does_not_leave_the_sender_unable_to_ask_again(
 
     assert (await posts.revise_post(SENDER, change, FakeChannel(), drop))["status"] == "generating"
     await background.join()
+
+
+class DiscardedMeanwhile(InMemoryPosts):
+    """A store where the post is discarded between the revision's check and its lock."""
+
+    @override
+    async def move(self, *args: Any, **changes: Any) -> Post | None:
+        [post] = await self.all(SENDER)
+        post.status = "discarded"
+        return await super().move(*args, **changes)
+
+
+async def test_a_revision_whose_post_changed_meanwhile_does_not_start(
+    photos: InMemoryPhotos,
+) -> None:
+    store, image_gen = PostLifecycle(DiscardedMeanwhile()), CountingImageGen()
+    old = await sent_design(store, photos)
+    posts, background = maker(photos_model(), image_gen, photos, store=store)
+    change = {"post_id": "old", "change": "fondo verde", "part": "images"}
+
+    result = await posts.revise_post(SENDER, change, FakeChannel(), drop)
+    again = await posts.revise_post(SENDER, change, FakeChannel(), drop)
+
+    assert result == {"error": "post_not_pending"}
+    assert again["error"] == "post_not_pending"  # not "generation_in_progress": the guard is free
+    assert old.status == "discarded"
+    assert image_gen.calls == []
+    await background.join()

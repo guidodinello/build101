@@ -9,6 +9,7 @@ Allowed moves (ADR 0007 keeps the publisher behind the Owner's explicit approval
     pending_approval | approved -> discarded | replaced
     pending_approval | approved -> revising -> replaced   (a change was asked; the new one arrived)
     revising -> pending_approval | approved              (the new version failed: back as it was)
+    discarded -> replaced                                ([Sí, otro] made another video)
     failed -> publishing   ([Reintentar])
 
 Nothing else calls `PostStore.move`, the one write of a Post's status, and the publisher takes only
@@ -124,22 +125,32 @@ class PostLifecycle:
 
     async def replace(self, post: Post) -> None:
         """Retire a post a newer one stands in for: no longer approvable."""
-        await self._store.move(post.sender, post.id, RETIRABLE | DISCARDED, "replaced")
+        await self._store.move(
+            post.sender, post.id, RETIRABLE | DISCARDED, "replaced", before_revision=None
+        )
 
     async def retire(self, sender: str, post_id: str) -> bool:
         """`replace` for the post a remake replaces, if it is still pending or being revised."""
-        return await self._store.move(sender, post_id, RETIRABLE, "replaced") is not None
-
-    async def begin_revision(self, sender: str, post_id: str) -> None:
-        """Lock a pending post while its new version is made: no path may approve it (BUG-3)."""
-        post = await self.pending_post(sender, post_id)
-        if post is None:
-            return
-        # From the status just read, so that is the one a failed revision gives back.
-        before = post.status
-        await self._store.move(
-            sender, post_id, frozenset({before}), "revising", before_revision=before
+        return (
+            await self._store.move(sender, post_id, RETIRABLE, "replaced", before_revision=None)
+            is not None
         )
+
+    async def begin_revision(self, sender: str, post_id: str) -> bool:
+        """Lock a pending post while its new version is made: no path may approve it (BUG-3).
+
+        False if it was no longer pending, so nothing is locked.
+        """
+        # One move per status, in the order a post goes through them: the one that succeeds is
+        # what a failed revision gives back, and an [Aprobar] in between is caught by the second.
+        statuses: tuple[PostStatus, ...] = ("pending_approval", "approved")
+        for before in statuses:
+            locked = await self._store.move(
+                sender, post_id, frozenset({before}), "revising", before_revision=before
+            )
+            if locked is not None:
+                return True
+        return False
 
     async def cancel_revision(self, sender: str, post_id: str) -> bool:
         """The new version failed: the post gets back its status. False if it wasn't locked."""

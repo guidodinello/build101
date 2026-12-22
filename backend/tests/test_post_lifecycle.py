@@ -498,8 +498,8 @@ async def test_only_a_pending_post_can_be_locked_for_a_revision() -> None:
     lifecycle, [post] = await lifecycle_with("p1")
     await approve_and_publish(lifecycle, post)
 
-    await lifecycle.begin_revision(SENDER, "p1")
-    await lifecycle.begin_revision(SENDER, "nope")
+    assert not await lifecycle.begin_revision(SENDER, "p1")
+    assert not await lifecycle.begin_revision(SENDER, "nope")
 
     assert post.status == "publishing"
     assert not await lifecycle.cancel_revision(SENDER, "p1")
