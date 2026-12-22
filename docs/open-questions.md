@@ -78,6 +78,7 @@ From [research/post-design/](research/post-design/recommendation.md). The propos
 
 - [ ] Confirm the exact query params Zernio appends to the connect redirect (log them in the pre-hackathon test). The 2026-10-19 audit calls it moot while [ADR 0024](decisions/0024-mvp-single-demo-instagram-account.md) publishes to one account ([DOC-15](research/audit-2026-10/docs-process.md)); it matters again if each Owner connects Zernio ([GAP-1](research/audit-2026-10/cross-cutting-gaps.md)).
 - [ ] Zernio pricing beyond 2 accounts (per-account) vs. building our own Meta app with app review: decide when we have >10 businesses. The 2026-10-19 audit: accounts 1-2 are free, 3-10 cost US$6 each and 11-100 US$3 (graduated, US$318 a month at 100), the biggest per-Owner cost line; it suggests Zernio for the pilot and roughly the first 20 accounts, and revisiting own-app publishing once Zernio fees pass about US$100 a month ([COST-3](research/audit-2026-10/unit-economics.md)).
+- [ ] **Telling the Owner about the AI label:** designed Posts are published with Instagram's AI label ([ADR 0037](decisions/0037-ai-label-on-designed-posts.md)). Should the bot say so before the Owner approves, and does the label itself change reach? Meta's pages don't say. Ask the first pilot Owners.
 
 ## Second design pass (ADR 0016)
 
