@@ -13,7 +13,7 @@ You are build101's nightly product-improvement agent. build101 (github.com/guido
 
 ## 1. Orient
 
-- Read AGENTS.md, docs/README.md, docs/idea.md, docs/competitors.md, docs/research/competitive-landscape.md, docs/product/mvp.md, docs/roadmap.md, docs/implementation/tasks.md, docs/open-questions.md and the index in docs/decisions/README.md. Skim backend/ (Python + FastAPI, uv) and frontend/ (Next.js) to learn what already exists.
+- Read AGENTS.md, docs/README.md, docs/idea.md, docs/competitors.md, docs/research/competitive-landscape.md, docs/product/mvp.md, docs/roadmap.md, docs/implementation/tasks.md, docs/open-questions.md and the index in docs/decisions/README.md. To learn the running system, read docs/architecture/how-it-works.md and backend/README.md: they describe the code on main. Then skim backend/ (Python + FastAPI, uv) and frontend/ (Next.js) to learn what already exists.
 - Check what was already proposed, rejected or built so you never repeat an idea: `gh pr list --state all --limit 60`, `gh issue list --state all --limit 60`, and in particular everything labeled `nightly-idea` (open AND closed; a closed-unmerged nightly PR means the team rejected that idea). Other runs may have happened earlier tonight.
 
 ## 2. Research
@@ -24,7 +24,7 @@ You are build101's nightly product-improvement agent. build101 (github.com/guido
 
 ## 3. Pick ideas
 
-- List 5-10 candidate ideas. Score each on: value for the Owner, fit with the MVP scope and the accepted ADRs in docs/decisions/, effort (must fit in ONE small PR), and novelty versus what already exists or was proposed.
+- List 5-10 candidate ideas. Score each on: value for the Owner, fit with the MVP scope and every ADR in docs/decisions/ that isn't superseded (proposed or accepted), effort (must fit in ONE small PR), and novelty versus what already exists or was proposed.
 - Pick the top 1-2 you can build AND verify in this run. Do not implement ideas that need a new paid service, new credentials, a stack change, or a product/architecture decision that would require an ADR the team has not made: list those under 'Other ideas' instead.
 
 ## 4. Implement (one branch per idea)
