@@ -307,7 +307,8 @@ def format_reply(text, max_chars, locale): ...
 pyright runs in CI (standard mode, `app/` and `migrations/`; config in `pyproject.toml`). When a
 library's stubs are wrong, suppress with a scoped ignore and say why on the line or the line above;
 never a bare `# type: ignore`. `reportUnnecessaryTypeIgnoreComment` is on, so an ignore that stops
-being needed fails the check.
+being needed fails the check. `reportImplicitOverride` is on too: mark every method that
+overrides a base class method with `@override` (`from typing import override`).
 
 ```python
 # Pillow stubs: `getextrema()` is `float | tuple[int, int]`; a single band gives ints.
