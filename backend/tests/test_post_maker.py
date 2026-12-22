@@ -3,7 +3,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from io import BytesIO
-from typing import Any
+from typing import Any, override
 
 import httpx
 import pytest
@@ -158,7 +158,7 @@ async def test_photos_as_they_are_make_a_carousel_with_the_text_on_the_first(
     image_gen, channel, images = CountingImageGen(), FakeChannel(), PublicImages()
     posts, background = maker(model, image_gen, photos, images)
 
-    result = posts.create_post(
+    result = await posts.create_post(
         SENDER,
         {"brief": "muebles", "asset_ids": ["f1", "f2", "f3"], "style": "photos"},
         channel,
@@ -196,7 +196,7 @@ async def test_the_post_is_written_with_the_owners_brand_brain(
     )
     posts, background = maker(model, CountingImageGen(), photos, brand=brand)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "muebles", "asset_ids": ["f1", "f2", "f3"], "style": style},
         FakeChannel(),
@@ -224,7 +224,7 @@ async def test_without_a_brand_brain_the_post_gets_the_plain_instructions(
     )
     posts, background = maker(model, CountingImageGen(), photos)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "muebles", "asset_ids": ["f1"], "style": "photos"}, FakeChannel(), drop
     )
     await background.join()
@@ -246,7 +246,7 @@ async def test_a_post_goes_without_the_brand_brain_when_nothing_is_known(
         knowledge=FakeKnowledge(BusinessKnowledge()),
     )
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "muebles", "asset_ids": ["f1"], "style": "photos"},
         FakeChannel(),
@@ -262,7 +262,7 @@ async def test_the_senders_trend_notes_reach_the_draft(photos: InMemoryPhotos) -
     model = ScriptedModel(drafts={PostCopy: PostCopy(caption="Mesa", hashtags=[])})
     knowledge = FakeKnowledge(BusinessKnowledge(trend_notes="- [hook] Pieza heredable."))
     posts, background = maker(model, CountingImageGen(), photos, knowledge=knowledge)
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f1"], "style": "photos"}, FakeChannel(), drop
     )
     await background.join()
@@ -277,11 +277,11 @@ async def test_the_latest_kept_captions_reach_the_draft_newest_first(
     model = ScriptedModel(drafts={PostCopy: PostCopy(caption="Mesa", hashtags=[])})
     store = PostLifecycle()
     for n, status in enumerate(["published", "discarded", "published", "pending_approval"], 1):
-        store.add(
+        await store.add(
             Post(f"p{n}", SENDER, [PostImage("a.jpg", b"x")], f"Caption {n}", status=status)  # pyright: ignore[reportArgumentType]
         )
     posts, background = maker(model, CountingImageGen(), photos, store=store)
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f1"], "style": "photos"}, FakeChannel(), drop
     )
     await background.join()
@@ -294,10 +294,14 @@ async def test_the_latest_kept_captions_reach_the_draft_newest_first(
 async def test_a_post_being_revised_is_not_a_recent_caption(photos: InMemoryPhotos) -> None:
     model = ScriptedModel(drafts={PostCopy: PostCopy(caption="Mesa", hashtags=[])})
     store = PostLifecycle()
-    store.add(Post("p1", SENDER, [PostImage("a.jpg", b"x")], "Kept caption", status="published"))
-    store.add(Post("p2", SENDER, [PostImage("a.jpg", b"x")], "Old version", status="revising"))
+    await store.add(
+        Post("p1", SENDER, [PostImage("a.jpg", b"x")], "Kept caption", status="published")
+    )
+    await store.add(
+        Post("p2", SENDER, [PostImage("a.jpg", b"x")], "Old version", status="revising")
+    )
     posts, background = maker(model, CountingImageGen(), photos, store=store)
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f1"], "style": "photos"}, FakeChannel(), drop
     )
     await background.join()
@@ -316,7 +320,7 @@ async def test_one_photo_is_a_single_image_post_without_numbering(photos: InMemo
     channel = FakeChannel()
     posts, background = maker(model, CountingImageGen(), photos)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f2"], "style": "photos"}, channel, drop
     )
     await background.join()
@@ -331,7 +335,7 @@ async def test_a_design_of_several_photos_builds_each_slide_from_its_photo(
     image_gen, channel = CountingImageGen(), FakeChannel()
     posts, background = maker(model, image_gen, photos)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "muebles", "asset_ids": ["f1", "f2", "f3"], "style": "design"},
         channel,
@@ -353,7 +357,7 @@ async def test_a_design_with_a_slide_count_uses_all_photos_on_every_slide(
     image_gen, channel = CountingImageGen(), FakeChannel()
     posts, background = maker(model, image_gen, photos)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1"], "style": "design", "slide_count": 3},
         channel,
@@ -373,7 +377,7 @@ async def test_a_sent_design_emits_an_event_with_its_headlines_and_text(
     events: list[Event] = []
     posts, background = maker(model, CountingImageGen(), photos)
 
-    result = posts.create_post(
+    result = await posts.create_post(
         SENDER,
         {"brief": "m", "asset_ids": ["f1", "f2"], "style": "design"},
         FakeChannel(),
@@ -402,7 +406,7 @@ async def test_the_event_is_sent_once_the_guard_is_free(photos: InMemoryPhotos) 
         # The guard is free, so an Owner turn can ask for another post meanwhile.
         seen.append((sender, event, SENDER in posts._generating))
 
-    result = posts.create_post(
+    result = await posts.create_post(
         SENDER, {"brief": "m", "asset_ids": ["f1"], "style": "design"}, channel, notify
     )
     await background.join()
@@ -420,7 +424,7 @@ async def test_a_failing_notify_is_not_a_failed_post(photos: InMemoryPhotos) -> 
     async def notify(sender: str, event: Event, to: object) -> None:
         raise RuntimeError("boom")
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "m", "asset_ids": ["f1"], "style": "design"}, channel, notify
     )
     await background.join()
@@ -435,7 +439,7 @@ async def test_a_text_too_long_for_a_caption_follows_the_images(photos: InMemory
     channel = FakeChannel()
     posts, background = maker(model, CountingImageGen(), photos)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "m", "asset_ids": ["f1", "f2"], "style": "photos"}, channel, drop
     )
     await background.join()
@@ -452,13 +456,15 @@ async def test_a_failed_generation_emits_the_failure_and_frees_the_guard(
     posts, background = maker(model, image_gen, photos)
     request = {"brief": "mesa", "asset_ids": ["f1"], "style": "design"}
 
-    result = posts.create_post(SENDER, request, channel, recorder(events))
+    result = await posts.create_post(SENDER, request, channel, recorder(events))
     await background.join()
 
     assert channel.sent == []  # the orchestrator tells the Owner, not the maker
     assert events == [PostFailed(result["post_id"], "design", ("f1",), "mesa")]
     assert "Nothing reached the Owner" in events[0].note()
-    assert posts.create_post(SENDER, request, channel, recorder(events))["status"] == "generating"
+    assert (await posts.create_post(SENDER, request, channel, recorder(events)))[
+        "status"
+    ] == "generating"
     await background.join()
 
 
@@ -475,7 +481,7 @@ async def test_only_designs_count_toward_the_daily_limit(photos: InMemoryPhotos)
 
     results = []
     for arguments in (as_they_are, as_they_are, design, as_they_are, design):
-        results.append(posts.create_post(SENDER, arguments, FakeChannel(), drop))
+        results.append(await posts.create_post(SENDER, arguments, FakeChannel(), drop))
         await background.join()
 
     assert [result.get("error") for result in results] == [None, None, None, None, "daily_limit"]
@@ -500,7 +506,7 @@ async def test_bad_requests_start_nothing(
     image_gen = CountingImageGen()
     posts, background = maker(ScriptedModel(), image_gen, photos)
 
-    result = posts.create_post(SENDER, arguments, FakeChannel(), drop)
+    result = await posts.create_post(SENDER, arguments, FakeChannel(), drop)
     await background.join()
 
     assert result["error"] == error
@@ -541,12 +547,12 @@ async def test_a_sent_post_waits_for_approval_with_its_images_in_order(
     store, channel = PostLifecycle(), FakeChannel()
     posts, background = maker(photos_model(), CountingImageGen(), photos, store=store)
 
-    result = posts.create_post(
+    result = await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f1", "f2", "f3"], "style": "photos"}, channel, drop
     )
     await background.join()
 
-    [post] = store.pending(SENDER)
+    [post] = await store.pending(SENDER)
     assert post.id == result["post_id"]
     assert (post.format, post.caption) == ("carousel", POST_TEXT)
     assert [f"https://backend.test{image.path}" for image in post.images] == [
@@ -558,24 +564,24 @@ async def test_a_single_photo_is_stored_as_an_image_post(photos: InMemoryPhotos)
     store = PostLifecycle()
     posts, background = maker(photos_model(), CountingImageGen(), photos, store=store)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f2"], "style": "photos"}, FakeChannel(), drop
     )
     await background.join()
 
-    assert [post.format for post in store.pending(SENDER)] == ["image"]
+    assert [post.format for post in await store.pending(SENDER)] == ["image"]
 
 
 async def test_a_failed_generation_stores_nothing(photos: InMemoryPhotos) -> None:
     store = PostLifecycle()
     posts, background = maker(photos_model(), CountingImageGen(fail=True), photos, store=store)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f1"], "style": "design"}, FakeChannel(), drop
     )
     await background.join()
 
-    assert store.pending(SENDER) == []
+    assert await store.pending(SENDER) == []
 
 
 async def test_the_remade_post_replaces_the_old_one_only_once_it_is_sent(
@@ -583,10 +589,10 @@ async def test_the_remade_post_replaces_the_old_one_only_once_it_is_sent(
 ) -> None:
     store = PostLifecycle()
     old = Post("old", SENDER, [PostImage("/media/x.jpg", b"x")], "caption")
-    store.add(old)
+    await store.add(old)
     posts, background = maker(photos_model(), CountingImageGen(), photos, store=store)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "otro título", "asset_ids": ["f1"], "style": "photos", "replaces": "old"},
         FakeChannel(),
@@ -596,8 +602,8 @@ async def test_the_remade_post_replaces_the_old_one_only_once_it_is_sent(
     await background.join()
 
     assert old.status == "replaced"
-    assert [post.id for post in store.pending(SENDER)] != ["old"]
-    assert len(store.pending(SENDER)) == 1
+    assert [post.id for post in await store.pending(SENDER)] != ["old"]
+    assert len(await store.pending(SENDER)) == 1
 
 
 async def test_replacing_something_unknown_or_not_pending_is_ignored(
@@ -605,11 +611,11 @@ async def test_replacing_something_unknown_or_not_pending_is_ignored(
 ) -> None:
     store = PostLifecycle()
     published = Post("done", SENDER, [PostImage("/media/x.jpg", b"x")], "caption", "published")
-    store.add(published)
+    await store.add(published)
     posts, background = maker(photos_model(), CountingImageGen(), photos, store=store)
 
     for replaces in ("done", "nope"):
-        posts.create_post(
+        await posts.create_post(
             SENDER,
             {"brief": "mesa", "asset_ids": ["f1"], "style": "photos", "replaces": replaces},
             FakeChannel(),
@@ -618,18 +624,18 @@ async def test_replacing_something_unknown_or_not_pending_is_ignored(
         await background.join()
 
     assert published.status == "published"
-    assert len(store.pending(SENDER)) == 2
+    assert len(await store.pending(SENDER)) == 2
 
 
-def test_a_publishing_post_is_never_dropped_to_make_room() -> None:
+async def test_a_publishing_post_is_never_dropped_to_make_room() -> None:
     store = PostLifecycle(InMemoryPosts(max_per_sender=2))
     busy = Post("busy", SENDER, [], "c", "publishing")
     for post in (busy, Post("a", SENDER, [], "c"), Post("b", SENDER, [], "c")):
-        store.add(post)
+        await store.add(post)
 
-    assert store.get(SENDER, "busy") is busy
-    assert store.get(SENDER, "a") is None
-    assert store.get(SENDER, "b") is not None
+    assert await store.get(SENDER, "busy") is busy
+    assert await store.get(SENDER, "a") is None
+    assert await store.get(SENDER, "b") is not None
 
 
 LOGO_RED = (220, 0, 0)
@@ -647,7 +653,7 @@ async def test_a_post_with_the_logo_stamps_it_on_every_image(photos: InMemoryPho
     store = PostLifecycle()
     posts, background = maker(model, CountingImageGen(), photos, store=store)
 
-    result = posts.create_post(
+    result = await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1", "f2"], "style": "photos", "with_logo": True},
         FakeChannel(),
@@ -655,7 +661,7 @@ async def test_a_post_with_the_logo_stamps_it_on_every_image(photos: InMemoryPho
     )
     await background.join()
 
-    post = store.get(SENDER, result["post_id"])
+    post = await store.get(SENDER, result["post_id"])
     assert post is not None and post.with_logo
     for image in post.images:
         red, green, blue = bottom_right_pixel(image.data)
@@ -670,7 +676,7 @@ async def test_a_design_hands_the_logo_to_the_template_instead_of_stamping_it(
     renderer, store = MockRenderer(), PostLifecycle()
     posts, background = maker(model, CountingImageGen(), photos, store=store, renderer=renderer)
 
-    result = posts.create_post(
+    result = await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1", "f2"], "style": "design", "with_logo": True},
         FakeChannel(),
@@ -680,7 +686,7 @@ async def test_a_design_hands_the_logo_to_the_template_instead_of_stamping_it(
 
     assert [slide.logo is not None for slide in renderer.slides] == [True, True]
     assert renderer.slides[0].logo is not None and renderer.slides[0].logo.tone == "dark"
-    post = store.get(SENDER, result["post_id"])
+    post = await store.get(SENDER, result["post_id"])
     assert post is not None
     assert all(bottom_right_pixel(image.data)[0] < 180 for image in post.images)
 
@@ -694,7 +700,7 @@ async def test_every_designed_slide_is_rendered_from_its_copy_and_the_brand(
         model, CountingImageGen(), photos, brand=brand_brain(), renderer=renderer
     )
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1", "f2", "f3"], "style": "design"},
         FakeChannel(),
@@ -720,7 +726,7 @@ async def test_a_panorama_built_from_one_photo_per_slide_falls_back_to_editorial
     image_gen, renderer = CountingImageGen(), MockRenderer()
     posts, background = maker(model, image_gen, photos, renderer=renderer)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1", "f2", "f3"], "style": "design"},
         FakeChannel(),
@@ -737,7 +743,7 @@ async def test_a_post_with_the_logo_without_one_is_refused(photos: InMemoryPhoto
     channel = FakeChannel()
     posts, background = maker(model, CountingImageGen(), photos)
 
-    result = posts.create_post(
+    result = await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1"], "style": "photos", "with_logo": True},
         channel,
@@ -749,7 +755,7 @@ async def test_a_post_with_the_logo_without_one_is_refused(photos: InMemoryPhoto
     assert model.structured_calls == []
 
 
-def sent_design(store: PostLifecycle, photos: InMemoryPhotos) -> Post:
+async def sent_design(store: PostLifecycle, photos: InMemoryPhotos) -> Post:
     found, _ = photos.find(SENDER, ["f1", "f2"])
     post = Post(
         "old",
@@ -762,7 +768,7 @@ def sent_design(store: PostLifecycle, photos: InMemoryPhotos) -> Post:
         headlines=["Roble macizo", "Hecha a mano"],
         style_prompt="warm, beige",
     )
-    store.add(post)
+    await store.add(post)
     return post
 
 
@@ -771,10 +777,10 @@ async def test_a_caption_change_keeps_the_images_and_generates_nothing(
 ) -> None:
     store, image_gen, channel = PostLifecycle(), CountingImageGen(), FakeChannel()
     events: list[Event] = []
-    old = sent_design(store, photos)
+    old = await sent_design(store, photos)
     posts, background = maker(photos_model(), image_gen, photos, store=store, max_posts_per_day=0)
 
-    result = posts.revise_post(
+    result = await posts.revise_post(
         SENDER,
         {"post_id": "old", "change": "más corto", "part": "caption"},
         channel,
@@ -784,7 +790,7 @@ async def test_a_caption_change_keeps_the_images_and_generates_nothing(
 
     assert result["status"] == "generating"
     assert image_gen.calls == []  # not even the daily limit applies
-    [new] = store.pending(SENDER)
+    [new] = await store.pending(SENDER)
     assert [image.data for image in new.images] == [image.data for image in old.images]
     assert (new.headlines, new.style_prompt) == (old.headlines, old.style_prompt)
     assert new.brief == "mesa nueva\nCambio: más corto"
@@ -796,11 +802,11 @@ async def test_an_image_change_regenerates_the_design_from_the_previous_one(
     photos: InMemoryPhotos,
 ) -> None:
     store, image_gen = PostLifecycle(), CountingImageGen()
-    sent_design(store, photos)
+    await sent_design(store, photos)
     model = ScriptedModel(drafts={CarouselDraft: carousel_draft(2)})
     posts, background = maker(model, image_gen, photos, store=store)
 
-    posts.revise_post(
+    await posts.revise_post(
         SENDER, {"post_id": "old", "change": "fondo verde", "part": "images"}, FakeChannel(), drop
     )
     await background.join()
@@ -825,19 +831,21 @@ async def test_bad_revisions_start_nothing(
     photos: InMemoryPhotos, arguments: dict[str, str], error: str
 ) -> None:
     store, image_gen = PostLifecycle(), CountingImageGen()
-    store.add(Post("mine", SENDER, [PostImage("/media/x.jpg", b"x")], "caption"))
-    store.add(Post("done", SENDER, [PostImage("/media/y.jpg", b"y")], "caption", "published"))
+    await store.add(Post("mine", SENDER, [PostImage("/media/x.jpg", b"x")], "caption"))
+    await store.add(Post("done", SENDER, [PostImage("/media/y.jpg", b"y")], "caption", "published"))
     posts, background = maker(photos_model(), image_gen, photos, store=store)
 
-    assert posts.revise_post(SENDER, arguments, FakeChannel(), drop)["error"] == error
+    assert (await posts.revise_post(SENDER, arguments, FakeChannel(), drop))["error"] == error
 
 
 async def test_a_remake_by_create_post_shows_the_old_version(photos: InMemoryPhotos) -> None:
     store, model = PostLifecycle(), photos_model()
-    store.add(Post("old", SENDER, [PostImage("/media/x.jpg", b"x")], "Texto viejo", brief="mesa"))
+    await store.add(
+        Post("old", SENDER, [PostImage("/media/x.jpg", b"x")], "Texto viejo", brief="mesa")
+    )
     posts, background = maker(model, CountingImageGen(), photos, store=store)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "con la otra foto", "asset_ids": ["f2"], "style": "photos", "replaces": "old"},
         FakeChannel(),
@@ -857,7 +865,7 @@ async def test_the_owners_notes_reach_the_post_writer(photos: InMemoryPhotos) ->
         model, CountingImageGen(), photos, notes=["Siempre mencionar el envío gratis"]
     )
     arguments = {"brief": "mesa", "asset_ids": ["f1"], "style": "photos"}
-    posts.create_post(SENDER, arguments, FakeChannel(), drop)
+    await posts.create_post(SENDER, arguments, FakeChannel(), drop)
     await background.join()
 
     assert "- Siempre mencionar el envío gratis" in model.structured_systems[0]
@@ -887,7 +895,7 @@ async def test_the_products_in_the_posts_photos_reach_the_draft(
     knowledge = FakeKnowledge(BusinessKnowledge(), linked=[TABLE])
     posts, background = maker(model, CountingImageGen(), photos, knowledge=knowledge)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f1", "f2"]} | arguments, FakeChannel(), drop
     )
     await background.join()
@@ -902,13 +910,13 @@ async def test_the_products_in_the_posts_photos_reach_the_draft(
 
 async def test_a_caption_change_gets_the_products_too(photos: InMemoryPhotos) -> None:
     store = PostLifecycle()
-    old = sent_design(store, photos)
+    old = await sent_design(store, photos)
     old.source_photos[0].asset_id = TABLE_ASSET
     model = photos_model()
     knowledge = FakeKnowledge(BusinessKnowledge(), linked=[TABLE])
     posts, background = maker(model, CountingImageGen(), photos, store=store, knowledge=knowledge)
 
-    posts.revise_post(
+    await posts.revise_post(
         SENDER, {"post_id": "old", "change": "más corto", "part": "caption"}, FakeChannel(), drop
     )
     await background.join()
@@ -924,7 +932,7 @@ async def test_photos_not_stored_as_brand_assets_have_no_products(
     knowledge = FakeKnowledge(BusinessKnowledge(), linked=[TABLE])
     posts, background = maker(model, CountingImageGen(), photos, knowledge=knowledge)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "mesa", "asset_ids": ["f1"], "style": "photos"}, FakeChannel(), drop
     )
     await background.join()
@@ -966,7 +974,7 @@ async def test_a_post_past_its_deadline_fails_and_frees_the_guard(
     posts, background = maker(model, image_gen, photos, deadline_s=0.05)
     request = {"brief": "mesa", "asset_ids": ["f1"], "style": "design", "slide_count": 3}
 
-    result = posts.create_post(SENDER, request, channel, recorder(events))
+    result = await posts.create_post(SENDER, request, channel, recorder(events))
     await background.join()
     await asyncio.sleep(0.05)
 
@@ -974,7 +982,9 @@ async def test_a_post_past_its_deadline_fails_and_frees_the_guard(
     assert "too long" in events[0].note()
     assert (image_gen.calls, image_gen.waiting) == (1, 0)  # the cover, cancelled; no slide after
     assert channel.images == []
-    assert posts.create_post(SENDER, request, channel, recorder(events))["status"] == "generating"
+    assert (await posts.create_post(SENDER, request, channel, recorder(events)))[
+        "status"
+    ] == "generating"
     await background.join()
 
 
@@ -991,7 +1001,7 @@ async def test_a_render_that_fails_once_keeps_the_scenes(photos: InMemoryPhotos)
     )
     posts, background = maker(model, image_gen, photos, renderer=renderer)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1"], "style": "design", "slide_count": 3},
         channel,
@@ -1025,7 +1035,7 @@ async def test_a_render_that_keeps_failing_fails_the_post(
     )
     posts, background = maker(model, CountingImageGen(), photos, renderer=renderer)
 
-    result = posts.create_post(
+    result = await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1"], "style": "design"},
         FakeChannel(),
@@ -1046,14 +1056,14 @@ async def test_a_design_that_fails_before_reaching_the_owner_gives_back_the_dail
     posts, background = maker(model, image_gen, photos, max_posts_per_day=1)
     design = {"brief": "m", "asset_ids": ["f1"], "style": "design"}
 
-    failed = posts.create_post(SENDER, design, FakeChannel(), drop)
+    failed = await posts.create_post(SENDER, design, FakeChannel(), drop)
     await background.join()
     image_gen.fail = False
-    sent = posts.create_post(SENDER, design, FakeChannel(), drop)
+    sent = await posts.create_post(SENDER, design, FakeChannel(), drop)
     await background.join()
 
     assert failed["status"] == sent["status"] == "generating"
-    assert posts.create_post(SENDER, design, FakeChannel(), drop) == {"error": "daily_limit"}
+    assert await posts.create_post(SENDER, design, FakeChannel(), drop) == {"error": "daily_limit"}
 
 
 class FailingSecondImage(FakeChannel):
@@ -1071,13 +1081,13 @@ async def test_a_design_that_reached_the_owner_in_part_still_counts(
     posts, background = maker(model, CountingImageGen(), photos, max_posts_per_day=1)
     design = {"brief": "m", "asset_ids": ["f1"], "style": "design", "slide_count": 2}
 
-    posts.create_post(SENDER, design, FailingSecondImage(), recorder(events))
+    await posts.create_post(SENDER, design, FailingSecondImage(), recorder(events))
     await background.join()
 
     assert [type(event) for event in events] == [PostFailed]
     assert "1 of its images already reached the Owner" in events[0].note()
     assert "Nothing reached the Owner" not in events[0].note()
-    assert posts.create_post(SENDER, design, FakeChannel(), drop) == {"error": "daily_limit"}
+    assert await posts.create_post(SENDER, design, FakeChannel(), drop) == {"error": "daily_limit"}
 
 
 async def test_a_design_cancelled_at_shutdown_gives_back_the_daily_design(
@@ -1089,13 +1099,13 @@ async def test_a_design_cancelled_at_shutdown_gives_back_the_daily_design(
     posts, background = maker(model, image_gen, photos, max_posts_per_day=1)
     design = {"brief": "m", "asset_ids": ["f1"], "style": "design"}
 
-    posts.create_post(SENDER, design, FakeChannel(), recorder(events))
+    await posts.create_post(SENDER, design, FakeChannel(), recorder(events))
     while not image_gen.calls:
         await asyncio.sleep(0)
     await background.stop()
 
     assert events == []
-    assert posts.create_post(SENDER, design, FakeChannel(), drop)["status"] == "generating"
+    assert (await posts.create_post(SENDER, design, FakeChannel(), drop))["status"] == "generating"
 
 
 def slide_fix(index: int, **changes: object) -> SlideReview:
@@ -1114,7 +1124,7 @@ def slide_fix(index: int, **changes: object) -> SlideReview:
 
 
 async def design(posts: PostMaker, background: BackgroundWork, channel: FakeChannel) -> None:
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "muebles", "asset_ids": ["f1", "f2", "f3"], "style": "design"},
         channel,
@@ -1207,7 +1217,7 @@ async def test_a_failed_redo_sends_the_post_as_first_rendered(photos: InMemoryPh
     channel, events = FakeChannel(), []
     posts, background = maker(model, FailingRedo(), photos, critic=DesignCritic(critic))
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "muebles", "asset_ids": ["f1", "f2", "f3"], "style": "design"},
         channel,
@@ -1251,19 +1261,19 @@ async def test_a_revision_locks_the_old_post_until_the_new_one_replaces_it(
     photos: InMemoryPhotos,
 ) -> None:
     store = PostLifecycle()
-    old = sent_design(store, photos)
-    store.approve(SENDER, "old")
+    old = await sent_design(store, photos)
+    await store.approve(SENDER, "old")
     posts, background = maker(photos_model(), CountingImageGen(), photos, store=store)
 
-    result = posts.revise_post(
+    result = await posts.revise_post(
         SENDER, {"post_id": "old", "change": "más corto", "part": "caption"}, FakeChannel(), drop
     )
 
     assert old.status == "revising"  # before anything is generated
-    assert store.pending(SENDER) == []
+    assert await store.pending(SENDER) == []
     await background.join()
     assert old.status == "replaced"
-    assert [post.id for post in store.pending(SENDER)] == [result["post_id"]]
+    assert [post.id for post in await store.pending(SENDER)] == [result["post_id"]]
 
 
 @pytest.mark.parametrize("approve_first", [False, True])
@@ -1271,14 +1281,14 @@ async def test_a_failed_revision_gives_the_old_post_back_and_says_the_change_fai
     photos: InMemoryPhotos, approve_first: bool
 ) -> None:
     store, events = PostLifecycle(), []
-    old = sent_design(store, photos)
+    old = await sent_design(store, photos)
     if approve_first:
-        store.approve(SENDER, "old")
+        await store.approve(SENDER, "old")
     before = old.status
     model = ScriptedModel(drafts={CarouselDraft: carousel_draft(2)})
     posts, background = maker(model, CountingImageGen(fail=True), photos, store=store)
 
-    result = posts.revise_post(
+    result = await posts.revise_post(
         SENDER,
         {"post_id": "old", "change": "fondo verde", "part": "images"},
         FakeChannel(),
@@ -1287,7 +1297,7 @@ async def test_a_failed_revision_gives_the_old_post_back_and_says_the_change_fai
     await background.join()
 
     assert old.status == before
-    assert store.pending(SENDER) == [old]
+    assert await store.pending(SENDER) == [old]
     [failed] = events
     assert isinstance(failed, PostFailed) and failed.post_id == result["post_id"]
     assert failed.replaces == "old"
@@ -1302,7 +1312,7 @@ async def test_a_failed_new_post_that_replaces_nothing_is_a_plain_failure(
     model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
     posts, background = maker(model, CountingImageGen(fail=True), photos)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER,
         {"brief": "mesa", "asset_ids": ["f1"], "style": "design"},
         FakeChannel(),
@@ -1319,16 +1329,16 @@ async def test_a_revision_that_cannot_start_leaves_the_old_post_as_it_was(
     photos: InMemoryPhotos,
 ) -> None:
     store, gate = PostLifecycle(), asyncio.Event()
-    old = sent_design(store, photos)
-    store.approve(SENDER, "old")
+    old = await sent_design(store, photos)
+    await store.approve(SENDER, "old")
     model = ScriptedModel(drafts={CarouselDraft: carousel_draft(1)})
     posts, background = maker(model, CountingImageGen(gate=gate), photos, store=store)
-    busy = posts.create_post(
+    busy = await posts.create_post(
         SENDER, {"brief": "otra", "asset_ids": ["f3"], "style": "design"}, FakeChannel(), drop
     )
     change = {"post_id": "old", "change": "fondo verde", "part": "images"}
 
-    result = posts.revise_post(SENDER, change, FakeChannel(), drop)
+    result = await posts.revise_post(SENDER, change, FakeChannel(), drop)
 
     assert busy["status"] == "generating"
     assert result == {"error": "generation_in_progress"}
@@ -1337,12 +1347,42 @@ async def test_a_revision_that_cannot_start_leaves_the_old_post_as_it_was(
     await background.join()
 
     limited, _ = maker(model, CountingImageGen(), photos, store=store, max_posts_per_day=0)
-    assert limited.revise_post(SENDER, change, FakeChannel(), drop) == {"error": "daily_limit"}
-    assert limited.create_post(
+    assert await limited.revise_post(SENDER, change, FakeChannel(), drop) == {
+        "error": "daily_limit"
+    }
+    assert await limited.create_post(
         SENDER,
         {"brief": "otra", "asset_ids": ["f3"], "style": "design", "replaces": "old"},
         FakeChannel(),
         drop,
     ) == {"error": "daily_limit"}
     assert old.status == "approved"
-    assert store.pending(SENDER)[0] is old
+    assert (await store.pending(SENDER))[0] is old
+
+
+class UnlockablePosts(InMemoryPosts):
+    """A store that fails once, on the first status change."""
+
+    failed = False
+
+    @override
+    async def move(self, *args: Any, **changes: Any) -> Post | None:
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("the store is down")
+        return await super().move(*args, **changes)
+
+
+async def test_a_failed_lock_does_not_leave_the_sender_unable_to_ask_again(
+    photos: InMemoryPhotos,
+) -> None:
+    store = PostLifecycle(UnlockablePosts())
+    await sent_design(store, photos)
+    posts, background = maker(photos_model(), CountingImageGen(), photos, store=store)
+    change = {"post_id": "old", "change": "más corto", "part": "caption"}
+
+    with pytest.raises(RuntimeError):
+        await posts.revise_post(SENDER, change, FakeChannel(), drop)
+
+    assert (await posts.revise_post(SENDER, change, FakeChannel(), drop))["status"] == "generating"
+    await background.join()

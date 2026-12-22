@@ -244,7 +244,7 @@ async def test_the_post_maker_lets_a_catalog_price_through() -> None:
     channel = FakeChannel()
     posts, background = maker(model, CountingImageGen(), photos, knowledge=knowledge)
 
-    posts.create_post(
+    await posts.create_post(
         SENDER, {"brief": "Mesa", "asset_ids": ["f1"], "style": "photos"}, channel, drop
     )
     await background.join()

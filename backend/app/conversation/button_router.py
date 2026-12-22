@@ -119,48 +119,50 @@ class ButtonRouter:
     async def _post_approve(
         self, sender: str, entity: str, channel: ChannelPort, notify: Notify
     ) -> Event:
-        post = self._posts.approve(sender, entity)
-        if post is None and self._posts.revising(sender, entity):
+        post = await self._posts.approve(sender, entity)
+        if post is None and await self._posts.revising(sender, entity):
             return RevisionInProgress(entity)
         return StaleButton() if post is None else PostApproved(post.id)
 
     async def _post_change(
         self, sender: str, entity: str, channel: ChannelPort, notify: Notify
     ) -> Event:
-        post = self._posts.pending_post(sender, entity)
+        post = await self._posts.pending_post(sender, entity)
         return StaleButton() if post is None else PostChangeAsked(post.id)
 
     async def _post_discard(
         self, sender: str, entity: str, channel: ChannelPort, notify: Notify
     ) -> Event:
-        post = self._posts.discard(sender, entity)
+        post = await self._posts.discard(sender, entity)
         return StaleButton() if post is None else PostDiscarded(post.id)
 
     async def _post_replace(
         self, sender: str, entity: str, channel: ChannelPort, notify: Notify
     ) -> Event:
-        post = self._posts.discarded_post(sender, entity)
+        post = await self._posts.discarded_post(sender, entity)
         if post is None:
             return StaleButton()
         if post.video is None:
-            return started(self._maker.remake(post, channel, notify), "Sí, otro")
+            return started(await self._maker.remake(post, channel, notify), "Sí, otro")
         if self._videos is None:  # the flag was turned off since
             return StaleButton()
         result = self._videos.remake(post, channel, notify)
         if not result.get("error"):
             # One tap, one clip: Veo bills per second, so the same button can't start a second.
-            self._posts.replace(post)
+            await self._posts.replace(post)
         return started(result, "Sí, otro")
 
     async def _post_publish(
         self, sender: str, entity: str, channel: ChannelPort, notify: Notify
     ) -> Event:
-        return publishing(entity, self._publisher.publish_approved(sender, entity, channel, notify))
+        return publishing(
+            entity, await self._publisher.publish_approved(sender, entity, channel, notify)
+        )
 
     async def _post_retry(
         self, sender: str, entity: str, channel: ChannelPort, notify: Notify
     ) -> Event:
-        return publishing(entity, self._publisher.retry(sender, entity, channel, notify))
+        return publishing(entity, await self._publisher.retry(sender, entity, channel, notify))
 
     async def _photo_post(
         self, sender: str, entity: str, channel: ChannelPort, notify: Notify
@@ -170,7 +172,9 @@ class ButtonRouter:
             return StaleButton()
         brief = "Post con esta foto" if len(photo_ids) == 1 else "Post con estas fotos"
         arguments = {"brief": brief, "asset_ids": photo_ids, "style": "photos"}
-        return started(self._maker.create_post(sender, arguments, channel, notify), "Sí, armalo")
+        return started(
+            await self._maker.create_post(sender, arguments, channel, notify), "Sí, armalo"
+        )
 
 
 def started(result: dict[str, Any], origin: str) -> Event:

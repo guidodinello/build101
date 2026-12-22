@@ -95,7 +95,7 @@ class Rig:
         self.store, self.maker = self.chat.lifecycle, self.chat.video_maker
         self.publishing = self.chat.publishing
 
-    def add_post(self, post_id: str = "p1") -> Post:
+    async def add_post(self, post_id: str = "p1") -> Post:
         photo = Photo("f1", make_image((900, 1200)), "mesa", local_now(), seen=True)
         post = Post(
             post_id,
@@ -104,7 +104,7 @@ class Rig:
             "Mesa de roble #muebles",
             source_photos=[photo],
         )
-        self.store.add(post)
+        await self.store.add(post)
         return post
 
     async def say(self, text: str = "hacelo video") -> None:
@@ -118,8 +118,8 @@ class Rig:
         await self.chat.handler.handle(tap, self.channel)
         await self.background.join()
 
-    def videos_of(self) -> list[Post]:
-        return [post for post in self.store.all(SENDER) if post.video is not None]
+    async def videos_of(self) -> list[Post]:
+        return [post for post in await self.store.all(SENDER) if post.video is not None]
 
     @property
     def said(self) -> list[str]:
@@ -133,7 +133,7 @@ def create_video(post_id: str = "p1") -> object:
 async def test_flag_off_the_model_never_gets_the_tool_or_the_video_prompt() -> None:
     model = ScriptedModel(replies=[create_video(), text_reply("No puedo hacer videos.")])
     rig = Rig(model, None)
-    rig.add_post()
+    await rig.add_post()
 
     await rig.say()
 
@@ -143,7 +143,7 @@ async def test_flag_off_the_model_never_gets_the_tool_or_the_video_prompt() -> N
     assert "## Videos" not in model.systems[0]
     # It called the tool anyway: the answer is unknown_tool and nothing runs.
     assert "unknown_tool" in json.dumps(model.calls[1])
-    assert rig.videos_of() == []
+    assert await rig.videos_of() == []
     assert rig.channel.video_headers == []
 
 
@@ -172,11 +172,11 @@ def test_flag_off_builds_no_video_maker_and_flag_on_builds_one(
 async def test_request_sends_the_video_with_buttons_and_approval_publishes_a_reel() -> None:
     video_gen = CountingVideoGen()
     rig = Rig(ScriptedModel(replies=[create_video(), STARTED, READY, TOLD]), video_gen)
-    source = rig.add_post()
+    source = await rig.add_post()
 
     await rig.say()
 
-    [video] = rig.videos_of()
+    [video] = await rig.videos_of()
     assert video.format == "reel"
     assert video.caption == source.caption
     assert source.status == "pending_approval"  # the image post is left as it was
@@ -204,16 +204,16 @@ async def test_request_sends_the_video_with_buttons_and_approval_publishes_a_ree
 
 async def test_nothing_publishes_a_video_the_owner_has_not_approved() -> None:
     rig = Rig(ScriptedModel(replies=[create_video(), STARTED, READY]), CountingVideoGen())
-    rig.add_post()
+    await rig.add_post()
 
     await rig.say()
 
-    [video] = rig.videos_of()
+    [video] = await rig.videos_of()
     assert video.status == "pending_approval"
     assert rig.publisher.calls == []
-    assert rig.publishing.publish_approved(SENDER, video.id, rig.channel, rig.chat.notify) == {
-        "error": "post_not_approved"
-    }
+    assert await rig.publishing.publish_approved(
+        SENDER, video.id, rig.channel, rig.chat.notify
+    ) == {"error": "post_not_approved"}
 
 
 @pytest.mark.parametrize(
@@ -233,12 +233,12 @@ async def test_a_failed_generation_tells_the_owner_once_and_publishes_nothing(
     video_gen = CountingVideoGen(error)
     model = ScriptedModel(replies=[create_video(), STARTED, FAILED])
     rig = Rig(model, video_gen)
-    rig.add_post()
+    await rig.add_post()
 
     await rig.say()
 
     assert len(video_gen.calls) == 1  # never retried: a retry can bill a second clip
-    assert rig.videos_of() == []
+    assert await rig.videos_of() == []
     assert rig.channel.buttons == []
     assert rig.publisher.calls == []
     assert rig.said == [STARTED.text, FAILED.text]
@@ -247,7 +247,7 @@ async def test_a_failed_generation_tells_the_owner_once_and_publishes_nothing(
 
 async def test_the_event_falls_back_to_fixed_text_when_the_model_fails() -> None:
     rig = Rig(ScriptedModel(replies=[create_video(), STARTED]), CountingVideoGen())
-    rig.add_post()
+    await rig.add_post()
     await rig.say()
     rig.model.fail = True  # from here on, event turns fall back
 
@@ -263,24 +263,23 @@ async def test_the_event_falls_back_to_fixed_text_when_the_model_fails() -> None
 async def test_blocked_is_refunded_but_other_failures_count_against_the_daily_limit() -> None:
     blocked = CountingVideoGen(VideoGenBlocked("safety"))
     rig = Rig(ScriptedModel(replies=[text_reply("ok")]), blocked, max_videos=1)
-    rig.add_post()
+    await rig.add_post()
     args = {"post_id": "p1"}
 
     for _ in range(2):  # each one is blocked, so each one is refunded and allowed
-        assert (
-            rig.maker.create_video(SENDER, args, rig.channel, rig.chat.notify)["status"]
-            == "generating"
-        )  # type: ignore[union-attr]
+        assert (await rig.maker.create_video(SENDER, args, rig.channel, rig.chat.notify))[
+            "status"
+        ] == "generating"  # type: ignore[union-attr]
         await rig.background.join()
 
     billed = CountingVideoGen(VideoGenUnavailable("503"))
     rig = Rig(ScriptedModel(replies=[text_reply("ok")]), billed, max_videos=1)
-    rig.add_post()
-    assert (
-        rig.maker.create_video(SENDER, args, rig.channel, rig.chat.notify)["status"] == "generating"
-    )  # type: ignore[union-attr]
+    await rig.add_post()
+    assert (await rig.maker.create_video(SENDER, args, rig.channel, rig.chat.notify))[
+        "status"
+    ] == "generating"  # type: ignore[union-attr]
     await rig.background.join()
-    assert rig.maker.create_video(SENDER, args, rig.channel, rig.chat.notify) == {
+    assert await rig.maker.create_video(SENDER, args, rig.channel, rig.chat.notify) == {
         "error": "video_daily_limit"
     }  # type: ignore[union-attr]
     assert len(billed.calls) == 1
@@ -289,39 +288,37 @@ async def test_blocked_is_refunded_but_other_failures_count_against_the_daily_li
 async def test_guards_run_in_code() -> None:
     rig = Rig(ScriptedModel(replies=[text_reply("ok")]), CountingVideoGen())
     assert rig.maker is not None
-    rig.add_post()
-    spent = rig.add_post("p2")
-    rig.store.published(spent, None, None)
+    await rig.add_post()
+    await rig.add_post("p2")
+    await rig.store.discard(SENDER, "p2")
     bare = Post("p3", SENDER, [PostImage("/media/y.jpg", b"jpeg")], "caption")
-    rig.store.add(bare)
+    await rig.store.add(bare)
 
-    assert rig.maker.create_video(SENDER, {"post_id": "nope"}, rig.channel, rig.chat.notify) == {
-        "error": "unknown_post"
-    }
-    assert rig.maker.create_video(SENDER, {"post_id": "p2"}, rig.channel, rig.chat.notify)[
+    assert await rig.maker.create_video(
+        SENDER, {"post_id": "nope"}, rig.channel, rig.chat.notify
+    ) == {"error": "unknown_post"}
+    assert (await rig.maker.create_video(SENDER, {"post_id": "p2"}, rig.channel, rig.chat.notify))[
         "error"
     ] == ("post_not_pending")
-    assert rig.maker.create_video(SENDER, {"post_id": "p3"}, rig.channel, rig.chat.notify) == {
-        "error": "no_photos"
-    }
-    assert (
-        rig.maker.create_video(SENDER, {"nope": 1}, rig.channel, rig.chat.notify)["error"]
-        == "invalid_arguments"
-    )
-    assert (
-        rig.maker.create_video(SENDER, {"post_id": "p1"}, rig.channel, rig.chat.notify)["status"]
-        == "generating"
-    )
-    assert rig.maker.create_video(SENDER, {"post_id": "p1"}, rig.channel, rig.chat.notify) == {
-        "error": "generation_in_progress"
-    }
+    assert await rig.maker.create_video(
+        SENDER, {"post_id": "p3"}, rig.channel, rig.chat.notify
+    ) == {"error": "no_photos"}
+    assert (await rig.maker.create_video(SENDER, {"nope": 1}, rig.channel, rig.chat.notify))[
+        "error"
+    ] == "invalid_arguments"
+    assert (await rig.maker.create_video(SENDER, {"post_id": "p1"}, rig.channel, rig.chat.notify))[
+        "status"
+    ] == "generating"
+    assert await rig.maker.create_video(
+        SENDER, {"post_id": "p1"}, rig.channel, rig.chat.notify
+    ) == {"error": "generation_in_progress"}
     await rig.background.join()
 
 
 async def test_an_event_turn_cannot_start_a_video() -> None:
     video_gen = CountingVideoGen()
     rig = Rig(ScriptedModel(replies=[create_video(), text_reply("No.")]), video_gen)
-    rig.add_post()
+    await rig.add_post()
 
     await rig.chat.notify(
         SENDER,
@@ -334,12 +331,12 @@ async def test_an_event_turn_cannot_start_a_video() -> None:
 
 async def test_revise_post_does_not_touch_a_video_post() -> None:
     rig = Rig(ScriptedModel(replies=[create_video(), STARTED, READY]), CountingVideoGen())
-    rig.add_post()
+    await rig.add_post()
     await rig.say()
-    [video] = rig.videos_of()
+    [video] = await rig.videos_of()
     posts = rig.chat.posts
 
-    result = posts.revise_post(
+    result = await posts.revise_post(
         SENDER,
         {"post_id": video.id, "change": "más corto", "part": "caption"},
         rig.channel,
@@ -352,27 +349,27 @@ async def test_revise_post_does_not_touch_a_video_post() -> None:
 async def test_another_after_discarding_a_video_makes_a_new_video_and_leaves_the_source() -> None:
     video_gen = CountingVideoGen()
     rig = Rig(ScriptedModel(replies=[create_video(), STARTED, READY, TOLD]), video_gen)
-    source = rig.add_post()
+    source = await rig.add_post()
     await rig.say()
-    [first] = rig.videos_of()
+    [first] = await rig.videos_of()
 
     await rig.tap(f"post_discard:{first.id}")
     await rig.tap(f"post_replace:{first.id}")
     await rig.background.join()
 
     assert len(video_gen.calls) == 2
-    assert len(rig.videos_of()) == 2
+    assert len(await rig.videos_of()) == 2
     assert first.status == "replaced"  # consumed by the tap
     assert source.status == "pending_approval"
-    assert [post.status for post in rig.videos_of()] == ["replaced", "pending_approval"]
+    assert [post.status for post in await rig.videos_of()] == ["replaced", "pending_approval"]
 
 
 async def test_another_is_one_shot_for_a_discarded_video() -> None:
     video_gen = CountingVideoGen()
     rig = Rig(ScriptedModel(replies=[create_video(), STARTED, READY, TOLD]), video_gen)
-    rig.add_post()
+    await rig.add_post()
     await rig.say()
-    [first] = rig.videos_of()
+    [first] = await rig.videos_of()
     await rig.tap(f"post_discard:{first.id}")
 
     await rig.tap(f"post_replace:{first.id}")
@@ -381,12 +378,12 @@ async def test_another_is_one_shot_for_a_discarded_video() -> None:
 
     assert len(video_gen.calls) == 2  # the request, and one remake
     assert first.status == "replaced"
-    assert len(rig.videos_of()) == 2
+    assert len(await rig.videos_of()) == 2
 
 
 async def test_another_on_a_video_post_is_stale_with_the_flag_off() -> None:
     rig = Rig(ScriptedModel(replies=[text_reply("ok")]), None)
-    source = rig.add_post()
+    source = await rig.add_post()
     video = Post(
         "v1",
         SENDER,
@@ -396,7 +393,7 @@ async def test_another_on_a_video_post_is_stale_with_the_flag_off() -> None:
         source_photos=source.source_photos,
         video=PostVideo("/media/v.mp4", b"mp4"),
     )
-    rig.store.add(video)
+    await rig.store.add(video)
 
     event = await rig.chat.buttons.handle(SENDER, "post_replace:v1", rig.channel, rig.chat.notify)
 
@@ -408,11 +405,11 @@ async def test_a_sent_video_stays_served_after_the_cache_cap_of_later_clips() ->
     """The Owner's header link and Zernio's fetch must not 404 once other clips evict it."""
     rig = Rig(ScriptedModel(replies=[create_video(), STARTED, READY, TOLD]), CountingVideoGen())
     rig.videos = PublicVideos(max_videos=2)
-    rig.videos.serve_from(rig.store.video)  # what the factory wires
+    rig.videos.serve_from(rig.store._store.video)  # what the factory wires
     rig.maker._videos = rig.videos  # type: ignore[union-attr]
-    rig.add_post()
+    await rig.add_post()
     await rig.say()
-    [video] = rig.videos_of()
+    [video] = await rig.videos_of()
     assert video.video is not None
     token = video.video.path.removeprefix("/media/").removesuffix(".mp4")
 

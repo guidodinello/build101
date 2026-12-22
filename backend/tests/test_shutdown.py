@@ -55,7 +55,7 @@ async def test_a_post_being_generated_at_shutdown_is_still_sent(
 
     assert len(channel.images) == 1
     assert channel.sent[-1] == (SENDER, FOLLOW_UP)
-    post = chat.lifecycle.get(SENDER, POST_ID)
+    post = await chat.lifecycle.get(SENDER, POST_ID)
     assert post is not None and post.status == "pending_approval"
 
 
@@ -123,7 +123,7 @@ async def test_kapso_and_zernio_close_after_a_publish_that_ends_during_the_shutd
     gate = asyncio.Event()
     rig = Rig(ScriptedModel(replies=[approve("p1"), STARTED, LIVE]), ClosingPublisher(gate=gate))
     channel = rig.channel = ClosingChannel()
-    post = rig.add_post("p1")
+    post = await rig.add_post("p1")
     publisher = rig.publisher
     assert isinstance(publisher, ClosingPublisher)
     # The app as deployed, with the clients a first request would have built.
